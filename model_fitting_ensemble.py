@@ -28,12 +28,12 @@ parser = ArgumentParser()
 parser.add_argument("--seed",type=int, default=0, help="Random seed used to generate observational noise")
 
 
-folder_name = "/Users/laurenhwillett/Desktop/DESI_KL/fiber_likelihood_things/mcmc_results/numpyro_sm_17_param_realism_3fiber_1600_800_4_speedup"
+folder_name = "/Users/laurenhwillett/Desktop/DESI_KL/fiber_likelihood_things/mcmc_results/testing"
 #check whether a folder already exists!!
-if os.path.isdir(folder_name) is False:
-    os.mkdir(folder_name)
-else:
-   raise TypeError('Folder already exists!!')
+#if os.path.isdir(folder_name) is False:
+    #os.mkdir(folder_name)
+#else:
+   #raise TypeError('Folder already exists!!')
 
 g_fwhm=1.2
 g_SNR = 300
@@ -94,7 +94,8 @@ g_obs_clean = build_image_obs(imagepars, psf=phot_psf, render_config=rc,
                              int_model=g_model, broadband_key='g')
 g_true = np.asarray(joint_source.render_broadband(true_pars, g_obs_clean, 'g'))
 
-g_noisy, g_var = add_intensity_noise(g_true, target_snr=g_SNR, seed=g_noise_seed, include_poisson=True)
+g_noisy, g_var = add_intensity_noise(g_true, target_snr=g_SNR, seed=g_noise_seed, include_poisson=False)
+#include_poisson=True is inconsistent with target_snr=300: mean Poisson variance (0.00238) exceeds matched-filter target (0.000136). Effective SNR with Poisson alone would be 71.7. Lower target_snr or set include_poisson=False.
 g_obs = build_image_obs(imagepars, psf=phot_psf, render_config=rc, int_model=g_model,
                        broadband_key='g', data=jnp.asarray(g_noisy), variance=g_var)
 plt.imshow(g_noisy)#, vmin=0, vmax=0.3)
@@ -107,7 +108,7 @@ spec_psf = galsim.Gaussian(spec_fwhm)
 
 fiber_rad = 0.75 # arcsec
 fiber_offset = 15.75105607509613*0.4 #arcsec (distance between fibers and center)
-SCR_DIR = '/Users/laurenhwillett/Desktop/DESI_KL/kl_roman_pipe_2/kl_roman_pipe/' #to get data folder
+SCR_DIR = '/Users/laurenhwillett/Desktop/DESI_KL/kl_roman_pipe/' #to get data folder
 chn = 'r' #this is the channel for the spectrum. needs to encompass redshifted H-alpha line
 _bp = SCR_DIR+"data/Bandpass/DESI/%s.dat"%(chn)
 
@@ -160,10 +161,10 @@ for i in range(0, len(rendered_spectra)):
     rendered_spec = rendered_spectra[i]
     spec_SNR = spec_SNRs[i]
     spec_noise_seed = spec_noise_seeds[i]
-    fiberspec_noisy, fiberspec_var = add_fiberspec_noise(rendered_spec, spec_SNR, include_poisson=True, seed=spec_noise_seed)
+    fiberspec_noisy, fiberspec_var = add_fiberspec_noise(rendered_spec, spec_SNR, include_poisson=False, seed=spec_noise_seed)
     fiberspectra_noisy.append(fiberspec_noisy)
     fiberspectra_var.append(fiberspec_var)
-    plt.errorbar(cubepars_instance.lambda_grid, fiberspec_noisy, yerr = np.sqrt(fiberspec_var), label='fiber '+ str(i+1)+ '; SNR =' + str(SNR))
+    plt.errorbar(cubepars_instance.lambda_grid, fiberspec_noisy, yerr = np.sqrt(fiberspec_var), label='fiber '+ str(i+1)+ '; SNR =' + str(spec_SNR))
     plt.xlabel('wavelength (nm)')
     plt.ylabel('flux')
     plt.xlim(685, 702.5)
@@ -225,7 +226,8 @@ config_nuts = NumpyroSamplerConfig(
     reparam_strategy='prior',
     max_tree_depth = 8,
     target_accept_prob=0.8,
-    chain_method='parallel',
+    #chain_method='parallel',
+    chain_method='sequential',
     seed=42)
 sampler = build_sampler('numpyro', task, config_nuts)
 result = sampler.run()

@@ -631,7 +631,9 @@ class NumpyroSampler(Sampler):
                     'diverging',
                     'accept_prob',
                     'num_steps',
+                    'adapt_state.step_size',
                     'energy',
+                    'potential_energy',
                 ),
             )
 
