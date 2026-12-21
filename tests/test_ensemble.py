@@ -962,6 +962,56 @@ def test_local_window_spec_knob_reaches_fit_obs_only(dev_spec, canonical_q):
         dataclasses.replace(dev_spec, render_line_window_mode='nearest')
 
 
+def test_line_kernel_spec_knob_reaches_mock_and_fit(dev_spec, canonical_q):
+    """model.render.line_kernel sets the dispersion-axis kernel of BOTH the mock
+    data vector and the fit observations (default keys6); 'tent' reproduces
+    the pre-keys6 renders."""
+    import dataclasses
+
+    assert dev_spec.render_line_kernel == 'keys6'
+    truth = scene_truth_defaults(canonical_q, dev_spec.fixed)
+    truth.update(
+        {
+            'cosi': 0.5,
+            'theta_int': 0.6,
+            'g1': 0.02,
+            'g2': -0.01,
+            'vel.vcirc': 200.0,
+            'z': 1.2,
+        }
+    )
+    tent_spec = dataclasses.replace(dev_spec, render_line_kernel='tent')
+    kw = dict(band_snrs={b: 100.0 for b in canonical_q.bands}, line_snr=40.0)
+    inp_k = build_fit_inputs(truth, 12345, dev_spec, canonical_q, **kw)
+    inp_t = build_fit_inputs(truth, 12345, tent_spec, canonical_q, **kw)
+    for key, obs_k in inp_k.grism_obs.items():
+        obs_t = inp_t.grism_obs[key]
+        assert obs_k.line_kernel == 'keys6' and obs_t.line_kernel == 'tent'
+        # mock data differ (kernel reaches the truth render)
+        assert not np.array_equal(np.asarray(obs_k.data), np.asarray(obs_t.data))
+    with pytest.raises(ValueError, match="line_kernel"):
+        dataclasses.replace(dev_spec, render_line_kernel='cubic')
+
+
+def test_load_run_without_line_kernel_rebuilds_with_tent(run_dir):
+    """A run dir whose resolved spec predates model.render.line_kernel ran with
+    the tent kernel; load_run must restore that (loudly), not the new default."""
+    import yaml
+
+    from kl_pipe.ensemble.expander import RESOLVED_SPEC_NAME, load_run
+
+    spec, _, _ = load_run(run_dir)
+    assert spec.render_line_kernel == 'keys6'
+    path = run_dir / 'provenance' / RESOLVED_SPEC_NAME
+    raw = yaml.safe_load(path.read_text())
+    assert raw['model']['render']['line_kernel'] == 'keys6'
+    del raw['model']['render']['line_kernel']
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.warns(UserWarning, match="line_kernel"):
+        old, _, _ = load_run(run_dir)
+    assert old.render_line_kernel == 'tent'
+
+
 def test_shear_information_increases_with_line_snr():
     """Data-only galaxy-frame shear widths (sigma_g+, sigma_gx) strictly
     decrease as emission-line SNR rises: the line-SNR knob controls the

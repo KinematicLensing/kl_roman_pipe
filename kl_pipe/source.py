@@ -348,6 +348,7 @@ class SourceModel:
             obs.grism_pars,
             obs.cube_pars.lambda_grid,
             oversample=obs.oversample,
+            line_kernel=obs.line_kernel,
         )
 
         # stamp-filling continuum dispersed by the closed-form trace kernel
@@ -363,6 +364,7 @@ class SourceModel:
                 build_cube_pars.image_pars,
                 obs.oversample,
                 obs.cube_pars.lambda_grid,
+                line_kernel=obs.line_kernel,
             )
 
         # post-dispersion PSF convolution: one exact padded linear
@@ -411,6 +413,7 @@ class SourceModel:
         fine_image_pars: 'ImagePars',
         oversample: int,
         lam_grid: jnp.ndarray,
+        line_kernel: str = 'keys6',
     ):
         """Disperse the flat stellar continuum to fill the stamp (closed form).
 
@@ -469,7 +472,11 @@ class SourceModel:
         half_nm = (grism_pars.image_pars.Ncol + 2) * grism_pars.dispersion
         window = (grism_pars.lambda_ref - half_nm, grism_pars.lambda_ref + half_nm)
         kernel, m_lo = continuum_trace_kernel(
-            grism_pars, lam_grid, oversample, integration_window=window
+            grism_pars,
+            lam_grid,
+            oversample,
+            integration_window=window,
+            line_kernel=line_kernel,
         )
         return disperse_continuum_analytic(I_cont_total, kernel, m_lo)
 
@@ -483,8 +490,9 @@ class SourceModel:
         """Render a grism image via closed-form per-spaxel dispersal.
 
         Each emission-line spaxel's dispersed footprint is evaluated analytically (a
-        Gaussian convolved with the bilinear tent along the dispersion
-        axis, the exact wavelength-continuum limit of the slice method);
+        Gaussian convolved with the ``line_kernel`` interpolant along the
+        dispersion axis, the exact wavelength-continuum limit of the slice
+        method on the same kernel);
         the flat continuum disperses through a precomputed exact trace
         kernel. No wavelength grid enters the line calculation, so
         accuracy is independent of ``n_lambda``. Shares the
@@ -512,6 +520,7 @@ class SourceModel:
             disperse_line_analytic,
             disperse_line_analytic_local,
             line_dispersion_offsets,
+            line_kernel_support,
         )
         from kl_pipe.grism import _apply_post_dispersion_pixel_response
         from kl_pipe.utils import build_map_grid_from_image_pars
@@ -597,16 +606,17 @@ class SourceModel:
             if halfwidth is None:
                 # standalone sizing from the concrete parameter values;
                 # jitted/inference use must freeze it in RenderConfig
+                pad = line_kernel_support(obs.line_kernel) + 2
                 try:
                     if local_window:
-                        halfwidth = int(6.0 * float(jnp.max(sigma_s))) + 3
+                        halfwidth = int(6.0 * float(jnp.max(sigma_s))) + pad
                     else:
                         halfwidth = (
                             int(
                                 float(jnp.max(jnp.abs(xi)))
                                 + 4.0 * float(jnp.max(sigma_s))
                             )
-                            + 3
+                            + pad
                         )
                 except jax.errors.ConcretizationTypeError as err:
                     raise ValueError(
@@ -626,7 +636,12 @@ class SourceModel:
                 disperse_line_analytic_local if local_window else disperse_line_analytic
             )
             dispersed = dispersed + disperse(
-                I_line, xi, sigma_s, halfwidth, weight=weight
+                I_line,
+                xi,
+                sigma_s,
+                halfwidth,
+                weight=weight,
+                line_kernel=obs.line_kernel,
             )
 
             # legacy line-window continuum accumulation; the realistic
@@ -651,12 +666,21 @@ class SourceModel:
 
         if cont_fills:
             cont_disp = self._render_continuum_dispersed(
-                pars, gp, plane, image_rotation, fine_ip, os_f, lam_grid
+                pars,
+                gp,
+                plane,
+                image_rotation,
+                fine_ip,
+                os_f,
+                lam_grid,
+                line_kernel=obs.line_kernel,
             )
             if cont_disp is not None:
                 dispersed = dispersed + cont_disp
         elif I_cont_total is not None:
-            kernel, m_lo = continuum_trace_kernel(gp, lam_grid, os_f)
+            kernel, m_lo = continuum_trace_kernel(
+                gp, lam_grid, os_f, line_kernel=obs.line_kernel
+            )
             dispersed = dispersed + disperse_continuum_analytic(
                 I_cont_total, kernel, m_lo
             )
@@ -840,6 +864,7 @@ class SourceModel:
                     build_cube_pars.image_pars,
                     obs.oversample,
                     obs.cube_pars.lambda_grid,
+                    line_kernel=obs.line_kernel,
                 )
                 if cont_disp is not None:
                     dispersed = dispersed + cont_disp

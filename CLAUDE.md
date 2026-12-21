@@ -135,6 +135,8 @@ For k-space intensity models: the rendering chain is `profile_FT × pixel_FT × 
 
 **Trade-off**: narrower cosi prior → smaller worst-case maxk → smaller grid → faster inference. The `maxk_threshold` parameter controls the aliasing budget (default 1e-3).
 
+**Grism dispersion-axis kernel**: `RenderConfig.line_kernel` = `'keys6'` (default; Keys 6-point cubic, adds no line broadening) or `'tent'` (linear interpolation, adds (fine px)²/6 along λ only — biases σ_v and acts as a shear-like blur; kept to reproduce pre-2026-12-11 runs). Used by the analytic line deposit, the continuum trace kernel and the slice path. Ensemble specs: `model.render.line_kernel`; run dirs without it rebuild with `'tent'`. Derivation: `docs/derivations/analytic_line_dispersal.md` §14.
+
 ### Factory Pattern
 
 Three registries with case-insensitive `build_*()` functions:

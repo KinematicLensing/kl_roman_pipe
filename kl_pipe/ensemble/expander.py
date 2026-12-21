@@ -25,6 +25,7 @@ snapshot, never the live registry.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import shutil
@@ -775,6 +776,22 @@ def load_run(run_dir: Path):
             stacklevel=2,
         )
         spec = EnsembleSpec.from_yaml(run_dir / "provenance" / "ensemble_spec.yaml")
+    spec_file = (
+        resolved if resolved.exists() else run_dir / "provenance" / "ensemble_spec.yaml"
+    )
+    raw_render = ((yaml.safe_load(spec_file.read_text()) or {}).get("model") or {}).get(
+        "render"
+    ) or {}
+    if "line_kernel" not in raw_render:
+        # expanded before model.render.line_kernel existed: those fits used
+        # the linear (tent) dispersion-axis kernel
+        warnings.warn(
+            f"{run_dir}: spec has no model.render.line_kernel (expanded before the "
+            "keys6 kernel); rebuilding with line_kernel='tent', the kernel those "
+            "fits ran with",
+            stacklevel=2,
+        )
+        spec = dataclasses.replace(spec, render_line_kernel="tent")
     config = ObservationConfig.from_yaml(
         run_dir / "provenance" / "observation_config.yaml"
     )

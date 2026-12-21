@@ -217,7 +217,13 @@ def _check_source_priors_fit_obs(
                 if rc.line_window_mode == "local"
                 else line_window_halfwidth_for_priors
             )
-            hw = size(source, priors, obs.grism_pars, rc.oversample)
+            hw = size(
+                source,
+                priors,
+                obs.grism_pars,
+                rc.oversample,
+                line_kernel=rc.line_kernel,
+            )
             return dataclasses.replace(rc, line_window_halfwidth=hw)
 
         # auto-derive + rebuild when the obs carries a builder-default rc;

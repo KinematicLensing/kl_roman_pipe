@@ -1281,6 +1281,11 @@ class EnsembleSpec:
     # 'local'); mock data are always rendered with the global window
     render_line_window_mode: str = "global"
 
+    # dispersion-axis interpolation kernel for mock AND fit grism renders
+    # ('keys6' | 'tent'); resolved specs written before this key existed ran
+    # with 'tent' (load_run restores that)
+    render_line_kernel: str = "keys6"
+
     # Laplace-preconditioner Hessian: 'fd' (central differences of the
     # compiled gradient; float64 only) or 'ad' (second-order autodiff; the
     # only option under KLPIPE_FP32)
@@ -1469,6 +1474,11 @@ class EnsembleSpec:
             raise ValueError(
                 f"fit.max_tree_depth must be an int in [1, 12], got "
                 f"{self.max_tree_depth!r}"
+            )
+        if self.render_line_kernel not in ("keys6", "tent"):
+            raise ValueError(
+                f"model.render.line_kernel must be 'keys6' or 'tent', got "
+                f"{self.render_line_kernel!r}"
             )
         if self.render_line_window_mode not in ("global", "local"):
             raise ValueError(
@@ -1700,7 +1710,7 @@ class EnsembleSpec:
         out at the value this spec resolved it to.
 
         The fit block, its escalation sub-block, the dispatch block and
-        model.render.line_window_mode are the optional keys with code defaults. A run
+        model.render.line_window_mode / line_kernel are the optional keys with code defaults. A run
         directory stores this resolved form so a later rebuild reads the values
         the fits actually ran with, not the defaults of whatever code does the
         rebuilding.
@@ -1787,6 +1797,7 @@ class EnsembleSpec:
         model = dict(out.get("model") or {})
         render = dict(model.get("render") or {})
         render["line_window_mode"] = self.render_line_window_mode
+        render["line_kernel"] = self.render_line_kernel
         model["render"] = render
         out["model"] = model
         return out
@@ -1993,7 +2004,9 @@ class EnsembleSpec:
         _reject_unknown(model, ("render",), f"{path}:model")
         render = model.get("render", {})
         _reject_unknown(
-            render, ("oversample", "line_window_mode"), f"{path}:model.render"
+            render,
+            ("oversample", "line_window_mode", "line_kernel"),
+            f"{path}:model.render",
         )
         render_oversample = _require_yaml_int(
             render, "oversample", 3, f"{path}:model.render"
@@ -2128,6 +2141,7 @@ class EnsembleSpec:
             catalog_population=catalog_population,
             render_oversample=render_oversample,
             render_line_window_mode=str(render.get("line_window_mode", "global")),
+            render_line_kernel=str(render.get("line_kernel", "keys6")),
             observed_config=str(observation["config"]),
             # catalog populations carry per-galaxy SNRs (both channels) in
             # the population table; the scalar fields get -1 sentinels so any

@@ -500,7 +500,9 @@ def _grism_pars_for_roll(
 _GRISM_REF_NORM_CACHE: Dict[tuple, float] = {}
 
 
-def _grism_reference_line_norm(config: 'ObservationConfig', oversample: int) -> float:
+def _grism_reference_line_norm(
+    config: 'ObservationConfig', oversample: int, line_kernel: str = 'keys6'
+) -> float:
     """L2 norm of the survey reference source's dispersed line template.
 
     The published grism limit refers to an extended reference source, not a
@@ -521,6 +523,7 @@ def _grism_reference_line_norm(config: 'ObservationConfig', oversample: int) -> 
         len(config.grism_rolls_deg) == 1,
         config.grism_rolls_deg[0],
         oversample,
+        line_kernel,
     )
     if key in _GRISM_REF_NORM_CACHE:
         return _GRISM_REF_NORM_CACHE[key]
@@ -550,7 +553,7 @@ def _grism_reference_line_norm(config: 'ObservationConfig', oversample: int) -> 
         grism_pars,
         z=z_ref,
         psf=_build_grism_psf(config.grism_psf, z_ref, mock=True),
-        render_config=RenderConfig(oversample=oversample),
+        render_config=RenderConfig(oversample=oversample, line_kernel=line_kernel),
     )
     line_template = np.asarray(source.render_grism(truth, obs_clean))
     norm = float(np.sqrt(np.sum(line_template**2)))
@@ -579,6 +582,7 @@ def _make_roll_obs(
     sigma_bkg=None,
     electrons_per_f17=None,
     line_window_mode='global',
+    line_kernel='keys6',
 ):
     grism_pars = _grism_pars_for_roll(config, z, roll_deg, single_roll)
     # render truth at the SAME oversample as the fit obs below (mirrors
@@ -592,7 +596,7 @@ def _make_roll_obs(
         grism_pars,
         z=z,
         psf=psf_mock,
-        render_config=RenderConfig(oversample=oversample),
+        render_config=RenderConfig(oversample=oversample, line_kernel=line_kernel),
         psf_kernel_size=kernel_size_mock,
     )
     data_true = np.asarray(source.render_grism(truth, obs_clean))
@@ -620,7 +624,9 @@ def _make_roll_obs(
         z=z,
         psf=psf_fit,
         render_config=RenderConfig(
-            oversample=oversample, line_window_mode=line_window_mode
+            oversample=oversample,
+            line_window_mode=line_window_mode,
+            line_kernel=line_kernel,
         ),
         data=jnp.asarray(data_noisy),
         variance=variance,
@@ -748,7 +754,9 @@ def build_fit_inputs(
     single_roll = len(config.grism_rolls_deg) == 1
     if config.noise_model == 'poisson':
         grism_sigma_bkg = grism_sigma_bkg_per_pass(
-            _grism_reference_line_norm(config, spec.render_oversample)
+            _grism_reference_line_norm(
+                config, spec.render_oversample, spec.render_line_kernel
+            )
         )
         lambda_obs_a = HALPHA_REST_A * (1.0 + z)
         electrons_per_f17 = float(grism_electrons_per_f17_per_pass(lambda_obs_a))
@@ -776,6 +784,7 @@ def build_fit_inputs(
             ),
             noise_model=config.noise_model,
             line_window_mode=spec.render_line_window_mode,
+            line_kernel=spec.render_line_kernel,
             sigma_bkg=grism_sigma_bkg,
             electrons_per_f17=electrons_per_f17,
         )

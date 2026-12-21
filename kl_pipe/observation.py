@@ -376,6 +376,15 @@ class GrismObs:
         )
 
     @property
+    def line_kernel(self) -> str:
+        """Dispersion-axis interpolation kernel; canonical source is render_config."""
+        return (
+            self.render_config.line_kernel
+            if self.render_config is not None
+            else 'keys6'
+        )
+
+    @property
     def continuum_fills_stamp(self) -> bool:
         """Continuum trace extent; canonical source is render_config."""
         return (

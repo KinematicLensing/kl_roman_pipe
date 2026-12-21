@@ -119,6 +119,15 @@ class RenderConfig:
         the tent support), not the centre offset, so it is about half the
         global one at production settings. Both modes agree to the size of
         the dropped tail (below 1e-9 of the peak). Analytic path only.
+    line_kernel : str
+        Interpolation kernel along the dispersion axis, used by the
+        analytic line deposit, the continuum trace kernel and the slice
+        path's per-slice resampling: ``'keys6'`` (default; Keys 1981
+        6-point cubic convolution, reproduces cubics so it adds no line
+        broadening) or ``'tent'`` (linear interpolation; adds (fine px)^2/6
+        of variance along the dispersion axis only, which broadens
+        sigma_v and acts as an anisotropic, shear-like blur; kept so
+        earlier runs reproduce). Grism obs only.
     continuum_fills_stamp : bool
         Spectral extent of the flat stellar continuum trace. ``True``
         (default) disperses the continuum over a window wide enough to
@@ -150,6 +159,7 @@ class RenderConfig:
     dispersal_method: str = 'analytic'
     line_window_halfwidth: Optional[int] = None
     line_window_mode: str = 'global'
+    line_kernel: str = 'keys6'
     continuum_fills_stamp: bool = True
     effective_maxk: Optional[float] = None
     stepk: Optional[float] = None
@@ -191,6 +201,10 @@ class RenderConfig:
             raise ValueError(
                 f"line_window_mode must be 'global' or 'local', got "
                 f"{self.line_window_mode!r}"
+            )
+        if self.line_kernel not in ('keys6', 'tent'):
+            raise ValueError(
+                f"line_kernel must be 'keys6' or 'tent', got {self.line_kernel!r}"
             )
         if self.line_window_halfwidth is not None and (
             not isinstance(self.line_window_halfwidth, (int, np.integer))
@@ -443,6 +457,8 @@ class RenderConfig:
             parts.append(f'line_window_halfwidth={self.line_window_halfwidth}')
         if self.line_window_mode != 'global':
             parts.append(f'line_window_mode={self.line_window_mode!r}')
+        if self.line_kernel != 'keys6':
+            parts.append(f'line_kernel={self.line_kernel!r}')
         if self.effective_maxk is not None:
             parts.append(f'effective_maxk={self.effective_maxk:.1f}')
         if self.stepk is not None:
@@ -472,6 +488,7 @@ def _render_config_flatten(rc):
         rc.continuum_fills_stamp,
         rc.effective_maxk,
         rc.stepk,
+        rc.line_kernel,
     )
 
 
@@ -491,6 +508,7 @@ def _render_config_unflatten(aux, children):
         continuum_fills_stamp=aux[11],
         effective_maxk=aux[12],
         stepk=aux[13],
+        line_kernel=aux[14],
     )
 
 
@@ -1065,6 +1083,20 @@ def _prior_upper(spec, n_sd_unbounded: float) -> float:
     return _unbounded_tail_upper(spec, n_sd_unbounded)
 
 
+def _prior_lower(spec, n_sd_unbounded: float) -> float:
+    """Worst-case lower value of a prior spec (or a fixed numeric)."""
+    if not hasattr(spec, 'bounds'):
+        return float(spec)
+    low, _ = spec.bounds
+    if low is not None:
+        return float(low)
+    from kl_pipe.priors import Gaussian
+
+    if isinstance(spec, Gaussian):
+        return float(spec.mu) - n_sd_unbounded * float(spec.sigma)
+    raise TypeError(f"cannot bound unbounded-below prior type {type(spec).__name__}")
+
+
 def _prior_abs_max(spec, n_sd_unbounded: float) -> float:
     """Worst-case |value| of a prior spec (or a fixed numeric)."""
     if not hasattr(spec, 'bounds'):
@@ -1095,6 +1127,7 @@ def line_window_halfwidth_for_priors(
     *,
     n_sigma: float = 4.0,
     n_sd_unbounded: float = 6.0,
+    line_kernel: str = 'keys6',
 ) -> int:
     """Prior-safe ``line_window_halfwidth`` for the analytic dispersal path.
 
@@ -1112,8 +1145,8 @@ def line_window_halfwidth_for_priors(
     ``|vel.v0| + vel.vcirc`` at the prior extremes (any LOS-projected
     rotation curve satisfies ``|v_los| <= |v0| + vcirc``). Truncating at
     ``n_sigma = 4`` leaves erfc(4/sqrt(2)) ~ 6e-5 of the line flux, below
-    the external-reference floors; two extra pixels cover the tent
-    support and rounding.
+    the external-reference floors; ``line_kernel_support + 1`` extra pixels
+    cover the interpolation-kernel support and rounding.
 
     Unbounded (Gaussian) priors use ``mu +/- n_sd_unbounded * sigma``.
 
@@ -1121,6 +1154,7 @@ def line_window_halfwidth_for_priors(
     ``<disp_owner>.dispersion`` entry is missing from ``priors``.
     """
     from kl_pipe.constants import C_KMS
+    from kl_pipe.dispersion import line_kernel_support
 
     spec = priors._param_spec
     for required in ('vel.v0', 'vel.vcirc', 'z'):
@@ -1133,6 +1167,7 @@ def line_window_halfwidth_for_priors(
         spec['vel.vcirc'], n_sd_unbounded
     )
     z_max = _prior_upper(spec['z'], n_sd_unbounded)
+    z_min = _prior_lower(spec['z'], n_sd_unbounded)
 
     if not source.emission_lines:
         raise ValueError(
@@ -1153,11 +1188,18 @@ def line_window_halfwidth_for_priors(
             )
         sigma_v_max = _prior_upper(spec[disp_key], n_sd_unbounded)
         lam_line = line.lambda_rest * (1.0 + z_max)
-        offset_px = abs(lam_line - grism_pars.lambda_ref) * scale
+        # |lambda_line(z) - lambda_ref| is linear in z: worst at a z-prior endpoint
+        offset_px = (
+            max(
+                abs(line.lambda_rest * (1.0 + z) - grism_pars.lambda_ref)
+                for z in (z_min, z_max)
+            )
+            * scale
+        )
         vel_px = lam_line * v_max / C_KMS * scale
         width_px = n_sigma * lam_line * sigma_v_max / C_KMS * scale
         worst = max(worst, offset_px + vel_px + width_px)
-    return int(np.ceil(worst)) + 2
+    return int(np.ceil(worst)) + line_kernel_support(line_kernel) + 1
 
 
 def local_line_window_halfwidth_for_priors(
@@ -1168,19 +1210,22 @@ def local_line_window_halfwidth_for_priors(
     *,
     n_sigma: float = 6.0,
     n_sd_unbounded: float = 6.0,
+    line_kernel: str = 'keys6',
 ) -> int:
     """Prior-safe ``line_window_halfwidth`` for ``line_window_mode='local'``.
 
     The local window is centred on each spaxel's own footprint centre, so it
-    only has to cover the profile width: ``ceil(n_sigma * max sigma_s) + 2``
+    only has to cover the profile width:
+    ``ceil(n_sigma * max sigma_s) + line_kernel_support + 1``
     with ``sigma_s = lambda_line * sigma_v_max / c / D * os`` at the prior
     extremes (worst case over emission lines, redshift at its prior upper
-    bound). Beyond six sigma the Gaussian-tent kernel is below 1e-9 of its
-    peak; the two extra taps cover the tent support and the centre rounding.
+    bound). Beyond six sigma the line profile is below 1e-9 of its
+    peak; the extra taps cover the kernel support and the centre rounding.
     Raises ``KeyError`` if ``z`` or a line's ``<disp_owner>.dispersion``
     prior is missing.
     """
     from kl_pipe.constants import C_KMS
+    from kl_pipe.dispersion import line_kernel_support
 
     spec = priors._param_spec
     if 'z' not in spec:
@@ -1209,4 +1254,4 @@ def local_line_window_halfwidth_for_priors(
         sigma_v_max = _prior_upper(spec[disp_key], n_sd_unbounded)
         lam_line = line.lambda_rest * (1.0 + z_max)
         sigma_s_max = max(sigma_s_max, lam_line * sigma_v_max / C_KMS * scale)
-    return int(np.ceil(n_sigma * sigma_s_max)) + 2
+    return int(np.ceil(n_sigma * sigma_s_max)) + line_kernel_support(line_kernel) + 1

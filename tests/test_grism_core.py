@@ -489,6 +489,10 @@ class TestDispersion:
         disperse_cube must scale pixel_offsets by oversample so the
         wavelength shifts index correctly into the fine grid. The fine 2D
         output sum-binned to coarse must match the coarse-cube dispersion.
+        The sum-binning identity for an unresolved one-pixel source is a
+        property of bilinear interpolation, so this test pins
+        line_kernel='tent'; test_disperse_oversample_kwarg_keys6 covers the
+        same plumbing for the default kernel on a resolved source.
         """
         Nrow, Ncol, Nlam = 32, 32, 7
         N = 3  # oversample factor
@@ -517,8 +521,12 @@ class TestDispersion:
             dispersion_angle=0.0,
         )
 
-        result_coarse = disperse_cube(cube_coarse, gp, lam, oversample=1)
-        result_fine = disperse_cube(cube_fine, gp, lam, oversample=N)
+        result_coarse = disperse_cube(
+            cube_coarse, gp, lam, oversample=1, line_kernel='tent'
+        )
+        result_fine = disperse_cube(
+            cube_fine, gp, lam, oversample=N, line_kernel='tent'
+        )
 
         # output shape: coarse=(Nrow,Ncol), fine=(Nrow*N, Ncol*N)
         assert result_coarse.shape == (Nrow, Ncol)
@@ -535,6 +543,37 @@ class TestDispersion:
         np.testing.assert_allclose(
             result_fine_binned, np.array(result_coarse), rtol=0.05, atol=1e-6
         )
+
+    def test_disperse_oversample_kwarg_keys6(self):
+        """keys6 counterpart: fine and coarse cubes hold point samples of the
+        same resolved source (Gaussian, sigma 3 coarse px), so the fine output
+        read at coarse-pixel centres matches the coarse output.
+
+        Measured 2026-12-11: keys6 2.6e-5 of peak (tent 1.5e-3); ignoring the
+        oversample offset scaling gives 0.17. Budget 10x measured, rounded up.
+        """
+        Nrow, Ncol, Nlam, N = 32, 32, 7, 3
+        weights = np.array([0.05, 0.2, 0.5, 1.0, 0.5, 0.2, 0.05])
+
+        def blob(n, scale):
+            c = (np.arange(n) + 0.5) / scale - 0.5
+            Y, X = np.meshgrid(c, c, indexing='ij')
+            return np.exp(-((X - 15.5) ** 2 + (Y - 15.5) ** 2) / (2 * 3.0**2))
+
+        cube_coarse = jnp.asarray(blob(Nrow, 1)[..., None] * weights)
+        cube_fine = jnp.asarray(blob(Nrow * N, N)[..., None] * weights)
+        ip = ImagePars(shape=(Nrow, Ncol), pixel_scale=0.11, indexing='ij')
+        lam = jnp.linspace(1306, 1318, Nlam)
+        gp = GrismPars(
+            image_pars=ip,
+            dispersion=1.1,
+            lambda_ref=float(lam[3]),
+            dispersion_angle=0.0,
+        )
+        coarse = np.asarray(disperse_cube(cube_coarse, gp, lam, oversample=1))
+        fine = np.asarray(disperse_cube(cube_fine, gp, lam, oversample=N))
+        centres = fine[N // 2 :: N, N // 2 :: N]
+        assert np.abs(centres - coarse).max() / coarse.max() < 3e-4
 
 
 # =============================================================================
@@ -2243,15 +2282,22 @@ class TestAnalytical:
     # 10. PA–dispersion angle coupling
     # ------------------------------------------------------------------
     def test_pa_dispersion_coupling(self):
-        """Antisymmetric grism signal scales approximately as
-        |cos(dispersion_angle - theta_int)|. Zero when perpendicular.
+        """Antisymmetric grism signal is largest with the dispersion along the
+        kinematic major axis, falls monotonically with the angle between
+        them, and vanishes when perpendicular.
 
         Column-flip decomposition: flip diff image left-right and subtract to
         extract the antisymmetric (velocity dipole) component along the
-        dispersion axis. Exact on the pixel grid — no interpolation artifacts.
-        Scaling is ~cos^1.5 (profile-dependent); cos is used as a reference
-        for correlation with a loose threshold.
+        dispersion axis. The amplitude is a near-null quantity (~1e-5 of the
+        signal), so it is measured on a resolved render (oversample 5, 0.05"
+        PSF): at oversample 1 it is set by the interpolant (bilinear gives
+        exactly |cos|, an artifact of linear interpolation; keys6 differs by
+        0.19). Reference = oversample 7, keys6, measured 2026-12-11:
+        [1, 0.631, 0.234, 0.166, 0] at 0/30/45/60/90 deg (the tent at
+        oversample 7 agrees within 0.013). Budget 0.07 = 10x the oversample
+        5 vs 7 difference (0.007), rounded up; |cos| is off by >= 0.23.
         """
+        import galsim
         import matplotlib.pyplot as plt
 
         vel_model = CenteredVelocityModel()
@@ -2292,14 +2338,15 @@ class TestAnalytical:
                 lambda_ref=LINE_LAMBDAS['Halpha'] * 2.0,
                 dispersion_angle=angle,
             )
-            cp = gp.to_cube_pars(z=1.0)
+            obs = build_grism_obs(
+                gp,
+                z=1.0,
+                psf=galsim.Gaussian(fwhm=0.05),
+                render_config=RenderConfig(oversample=5, dispersal_method='slice'),
+            )
 
-            grism_rot = np.array(
-                source.render_grism(source_pars_rot, _make_grism_obs_no_psf(gp, cp))
-            )
-            grism_norot = np.array(
-                source.render_grism(source_pars_norot, _make_grism_obs_no_psf(gp, cp))
-            )
+            grism_rot = np.array(source.render_grism(source_pars_rot, obs))
+            grism_norot = np.array(source.render_grism(source_pars_norot, obs))
 
             diff = grism_rot - grism_norot
 
@@ -2311,12 +2358,12 @@ class TestAnalytical:
 
         amplitudes = np.array(amplitudes)
 
-        # expected: |cos(angle - theta_int)| with theta_int=0
+        # resolved reference (oversample 7, keys6); see docstring
+        reference = np.array([1.0, 0.631, 0.234, 0.166, 0.0])
         expected_scaling = np.abs(np.cos(angles - source_pars_rot['theta_int']))
-        # normalize both to [0, 1] for correlation
         A_norm = amplitudes / amplitudes.max()
         E_norm = expected_scaling / expected_scaling.max()
-        corr = np.corrcoef(A_norm, E_norm)[0, 1]
+        ref_dev = np.abs(A_norm - reference).max()
 
         # perpendicular angle (π/2 for theta_int=0) should have near-zero signal
         perp_idx = np.argmin(expected_scaling)
@@ -2330,12 +2377,13 @@ class TestAnalytical:
 
         angles_deg = np.degrees(angles)
         axes[0].plot(angles_deg, A_norm, 'bo-', ms=8, label='measured A/A_max')
-        axes[0].plot(angles_deg, E_norm, 'r--s', ms=6, label='|cos(α − θ_int)|')
+        axes[0].plot(angles_deg, reference, 'k--d', ms=6, label='resolved reference')
+        axes[0].plot(angles_deg, E_norm, 'r:s', ms=6, label='|cos(α − θ_int)|')
         axes[0].plot(angles_deg, C2_norm, 'g:^', ms=5, label='cos²(α − θ_int)')
         axes[0].set_xlabel('Dispersion angle (deg)')
         axes[0].set_ylabel('Normalized amplitude')
         axes[0].legend()
-        axes[0].set_title(f'corr={corr:.4f}, perp_ratio={perp_ratio:.4f}')
+        axes[0].set_title(f'ref_dev={ref_dev:.4f}, perp_ratio={perp_ratio:.4f}')
 
         axes[1].bar(angles_deg, amplitudes, width=8, color='steelblue')
         axes[1].set_xlabel('Dispersion angle (deg)')
@@ -2345,12 +2393,12 @@ class TestAnalytical:
         # monotonic decrease from aligned to perpendicular
         monotonic = all(A_norm[i] > A_norm[i + 1] for i in range(len(A_norm) - 1))
 
-        ok = corr > 0.95 and perp_ratio < 0.01 and monotonic
+        ok = ref_dev < 0.07 and perp_ratio < 0.01 and monotonic
         color = 'green' if ok else 'red'
         fig.suptitle(
             f'PA–dispersion coupling — {"PASS" if ok else "FAIL"} '
-            f'(corr={corr:.4f}, perp_ratio={perp_ratio:.4f})'
-            f'\nAntisymmetric signal ~cos(dispersion_angle − theta_int)',
+            f'(ref_dev={ref_dev:.4f}, perp_ratio={perp_ratio:.4f})'
+            f'\nAntisymmetric signal vs resolved reference',
             color=color,
             fontsize=11,
         )
@@ -2359,7 +2407,7 @@ class TestAnalytical:
 
         assert monotonic, f"A_norm not monotonically decreasing: {A_norm}"
         assert perp_ratio < 0.01, f"perpendicular ratio {perp_ratio:.4f} >= 0.01"
-        assert corr > 0.95, f"cos-scaling correlation {corr:.4f} < 0.95"
+        assert ref_dev < 0.07, f"deviation from resolved reference {ref_dev:.4f}"
 
     # ------------------------------------------------------------------
     # 11. Kinematic amplitude scales with vcirc * sin(i)
