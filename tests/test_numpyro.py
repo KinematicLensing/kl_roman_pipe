@@ -30,7 +30,18 @@ from pathlib import Path
 from kl_pipe.velocity import CenteredVelocityModel
 from kl_pipe.parameters import ImagePars
 from kl_pipe.synthetic import SyntheticVelocity, SyntheticIntensity
-from kl_pipe.priors import Uniform, Gaussian, TruncatedNormal, PriorDict
+from kl_pipe.priors import (
+    Uniform,
+    Gaussian,
+    TruncatedNormal,
+    TruncatedNormalMixture,
+    LogNormal,
+    LogUniform,
+    TruncatedLogNormal,
+    ConditionalLogNormal,
+    CircularUniform,
+    PriorDict,
+)
 from kl_pipe.source import SourceModel
 from kl_pipe.observation import build_image_obs, build_velocity_obs
 from kl_pipe.sampling import (
@@ -43,8 +54,10 @@ from kl_pipe.sampling.numpyro import (
     NumpyroSampler,
     _LOG_PROB_CHUNK_SIZE,
     _batched_log_posterior_chunked,
-    compute_reparam_scales,
+    _build_potential_fn,
+    compute_latent_scales,
 )
+from kl_pipe.sampling.transforms import UnconstrainingTransform
 from kl_pipe.utils import get_test_dir
 
 
@@ -255,71 +268,260 @@ def test_chunked_log_posterior_matches_vmap():
 # ==============================================================================
 
 
-class TestReparameterization:
-    """Tests for Z-score reparameterization scaling."""
+class PriorOnlyTask:
+    """Duck-typed task whose log posterior is the log prior (likelihood off)."""
 
-    def test_gaussian_scaling(self):
-        """Gaussian prior uses mu and sigma directly."""
-        prior = Gaussian(100.0, 25.0)
-        loc, scale = compute_reparam_scales(prior, 'test')
-        assert loc == 100.0
-        assert scale == 25.0
+    def __init__(self, priors: PriorDict):
+        self.priors = priors
+        self.sampled_names = priors.sampled_names
+        self.fixed_params = priors.fixed_values
+        self._log_posterior_jittable = priors.log_prior
 
-    def test_truncated_normal_scaling(self):
-        """TruncatedNormal uses underlying Gaussian params."""
-        prior = TruncatedNormal(0.5, 0.2, 0.01, 0.99)
-        loc, scale = compute_reparam_scales(prior, 'test')
-        assert loc == 0.5
-        assert scale == 0.2
+    def get_log_posterior_fn(self):
+        return jax.jit(self._log_posterior_jittable)
 
-    def test_uniform_scaling(self):
-        """Uniform uses midpoint and quarter-range."""
-        prior = Uniform(0, 100)
-        loc, scale = compute_reparam_scales(prior, 'test')
-        assert loc == 50.0
-        assert scale == 25.0  # (100-0)/4
+    def get_log_posterior_and_grad_fn(self):
+        return jax.jit(jax.value_and_grad(self._log_posterior_jittable))
 
-    def test_reparam_strategy_none(self, simple_velocity_task):
-        """ReparamStrategy.NONE returns identity scales."""
-        task, _ = simple_velocity_task
+    def get_bounds(self):
+        return self.priors.get_bounds()
 
-        config = NumpyroSamplerConfig(
-            n_samples=10,
-            n_warmup=10,
-            n_chains=1,
-            reparam_strategy=ReparamStrategy.NONE,
-            seed=42,
-            progress=False,
+
+def _all_kinds_priors() -> PriorDict:
+    """One sampled parameter per prior type and transform kind."""
+    return PriorDict(
+        {
+            'g1': Uniform(-0.1, 0.1),
+            'v': Gaussian(200.0, 30.0),
+            'c': TruncatedNormal(0.5, 0.3, 0.1, 0.99),
+            'mix': TruncatedNormalMixture(
+                (
+                    TruncatedNormal(1.5, 0.9, 0.5, 2.0),
+                    TruncatedNormal(3.4, 1.3, 2.0, 6.0),
+                ),
+                (0.7, 0.3),
+            ),
+            'r': LogNormal(-1.0, 0.5),
+            'lu': LogUniform(0.01, 10.0),
+            'tl': TruncatedLogNormal(-1.0, 0.5, 0.05, 2.0),
+            'rt': ConditionalLogNormal('tl', float(np.log(0.4)), 0.3, 0.01, 5.0),
+            'th': CircularUniform(np.pi),
+        }
+    )
+
+
+def _latent_to_theta_fn(sampler):
+    """z -> physical theta, built independently of the numpyro model."""
+    transform, loc, scale = sampler._latent_coordinates()
+    loc, scale = jnp.asarray(loc), jnp.asarray(scale)
+    return lambda z: transform.inverse(loc + scale * z)
+
+
+def _model_log_density_minus_target(sampler, z_batch):
+    """log p_model(z) - [log p_task(theta(z)) + log|det dtheta/dz|] per z.
+
+    The Jacobian is taken by autodiff of z -> theta, so this does not reuse
+    the transform's own log_jacobian. Must be constant in z for the model to
+    target exactly the task posterior.
+    """
+    from numpyro.infer.util import log_density
+
+    transform, loc, scale = sampler._latent_coordinates()
+    model = sampler._build_numpyro_model(transform, loc, scale)
+    to_theta = _latent_to_theta_fn(sampler)
+    names = sampler.task.sampled_names
+    out = []
+    for z in z_batch:
+        params = {f"_z_{n}": jnp.asarray(z[i]) for i, n in enumerate(names)}
+        ld, _ = log_density(model, (), {}, params)
+        theta = to_theta(jnp.asarray(z))
+        _, logdet = jnp.linalg.slogdet(jax.jacfwd(to_theta)(jnp.asarray(z)))
+        out.append(float(ld - sampler.task._log_posterior_jittable(theta) - logdet))
+    return np.asarray(out)
+
+
+class TestTargetDensity:
+    """The density NUTS samples must equal the task posterior exactly.
+
+    A proper distribution on the latent sites (e.g. Normal(0, 1)) would
+    multiply the posterior by an extra prior. These checks are deterministic
+    and need no sampling.
+    """
+
+    def test_default_path_prior_only_all_kinds(self):
+        """Default path, every prior type: target - task posterior is constant."""
+        task = PriorOnlyTask(_all_kinds_priors())
+        sampler = NumpyroSampler(task, NumpyroSamplerConfig(progress=False))
+        z = np.asarray(
+            random.uniform(
+                random.PRNGKey(3), (8, len(task.sampled_names)), minval=-2.5, maxval=2.5
+            )
         )
+        diff = _model_log_density_minus_target(sampler, z)
+        assert np.all(np.isfinite(diff)), diff
+        # float64 round-off over 9 dims; a Normal(0, 1) latent spreads by O(1)
+        np.testing.assert_allclose(diff - diff[0], 0.0, atol=1e-8)
 
-        sampler = NumpyroSampler(task, config)
-        scales = sampler._compute_reparam_scales()
-
-        for name in task.sampled_names:
-            loc, scale = scales[name]
-            assert loc == 0.0
-            assert scale == 1.0
-
-    def test_reparam_strategy_prior(self, simple_velocity_task):
-        """ReparamStrategy.PRIOR uses prior statistics."""
+    @pytest.mark.parametrize("strategy", [ReparamStrategy.PRIOR, ReparamStrategy.NONE])
+    def test_default_path_with_likelihood(self, simple_velocity_task, strategy):
+        """Default path, real velocity likelihood: target - posterior is constant."""
         task, _ = simple_velocity_task
-
-        config = NumpyroSamplerConfig(
-            n_samples=10,
-            n_warmup=10,
-            n_chains=1,
-            reparam_strategy=ReparamStrategy.PRIOR,
-            seed=42,
-            progress=False,
+        sampler = NumpyroSampler(
+            task, NumpyroSamplerConfig(reparam_strategy=strategy, progress=False)
         )
+        z = np.asarray(
+            random.uniform(
+                random.PRNGKey(4), (6, len(task.sampled_names)), minval=-1.5, maxval=1.5
+            )
+        )
+        diff = _model_log_density_minus_target(sampler, z)
+        assert np.all(np.isfinite(diff)), diff
+        # relative to the log-posterior magnitude at these points
+        scale = max(1.0, float(np.max(np.abs(diff))))
+        np.testing.assert_allclose(diff - diff[0], 0.0, atol=1e-9 * scale)
 
-        sampler = NumpyroSampler(task, config)
-        scales = sampler._compute_reparam_scales()
+    def test_pre_fix_model_fails_the_check(self):
+        """Reference: a Normal(0, 1) latent makes the difference non-constant."""
+        import numpyro
+        import numpyro.distributions as dist
 
-        # Check that vel.vcirc uses its prior params
-        loc, scale = scales['vel.vcirc']
-        assert loc == 200.0  # TruncatedNormal mu
-        assert scale == 50.0  # TruncatedNormal sigma
+        task = PriorOnlyTask(
+            PriorDict({'g1': Uniform(-0.1, 0.1), 'v': Gaussian(200.0, 30.0)})
+        )
+        sampler = NumpyroSampler(task, NumpyroSamplerConfig(progress=False))
+
+        def build_with_normal_latent(transform, loc, scale):
+            f = task.get_log_posterior_fn()
+            loc, scale = jnp.asarray(loc), jnp.asarray(scale)
+
+            def model():
+                z = jnp.stack(
+                    [
+                        numpyro.sample(f"_z_{n}", dist.Normal(0.0, 1.0))
+                        for n in task.sampled_names
+                    ]
+                )
+                eta = loc + scale * z
+                numpyro.factor(
+                    "lp", f(transform.inverse(eta)) + transform.log_jacobian(eta)
+                )
+
+            return model
+
+        sampler._build_numpyro_model = build_with_normal_latent
+        z = np.array([[0.0, 0.0], [1.0, -1.0], [-1.5, 0.5]])
+        diff = _model_log_density_minus_target(sampler, z)
+        # -|z|^2 / 2 differs by 1.0 and 1.25 between these points
+        np.testing.assert_allclose(diff - diff[0], [0.0, -1.0, -1.25], atol=1e-8)
+
+    @pytest.mark.parametrize("unconstrained", [False, True])
+    def test_preconditioned_potential(self, unconstrained):
+        """Laplace path potential: -potential - task posterior - log|J| is zero."""
+        priors = _all_kinds_priors()
+        task = PriorOnlyTask(priors)
+        transform = (
+            UnconstrainingTransform.from_priors(priors) if unconstrained else None
+        )
+        potential = _build_potential_fn(task.get_log_posterior_fn(), transform)
+        theta = np.asarray(priors.sample(random.PRNGKey(5), 8), dtype=np.float64)
+        for th in theta:
+            if transform is None:
+                x, logdet = jnp.asarray(th), 0.0
+                th_x = x
+            else:
+                x = jnp.asarray(transform.forward(th))
+                th_x = transform.inverse(x)
+                _, logdet = jnp.linalg.slogdet(jax.jacfwd(transform.inverse)(x))
+            resid = -potential(x) - task._log_posterior_jittable(th_x) - logdet
+            assert abs(float(resid)) < 1e-9, float(resid)
+
+
+class TestLatentScales:
+    """Latent z-score (loc, scale) in unconstrained coordinates."""
+
+    def test_gaussian_prior_moments(self):
+        """Identity-kind Gaussian: loc, scale match mu, sigma within MC error."""
+        priors = PriorDict({'v': Gaussian(100.0, 25.0)})
+        t = UnconstrainingTransform.from_priors(priors)
+        loc, scale = compute_latent_scales(priors, t, ReparamStrategy.PRIOR)
+        # 4096 draws: MC error on the mean 25/64 = 0.39, on the sd ~0.28
+        assert abs(loc[0] - 100.0) < 4 * 0.39
+        assert abs(scale[0] - 25.0) < 4 * 0.28
+
+    def test_uniform_maps_to_standard_logistic(self):
+        """Logit-kind Uniform: eta is standard logistic, sd pi/sqrt(3)."""
+        priors = PriorDict({'g': Uniform(0.0, 100.0)})
+        t = UnconstrainingTransform.from_priors(priors)
+        loc, scale = compute_latent_scales(priors, t, ReparamStrategy.PRIOR)
+        sd = np.pi / np.sqrt(3.0)
+        # MC errors at 4096 draws: mean sd/64, sd ~0.02 (logistic kurtosis 4.2)
+        assert abs(loc[0]) < 4 * sd / 64
+        assert abs(scale[0] - sd) < 4 * 0.02
+
+    def test_none_strategy_is_identity(self):
+        priors = _all_kinds_priors()
+        t = UnconstrainingTransform.from_priors(priors)
+        loc, scale = compute_latent_scales(priors, t, ReparamStrategy.NONE)
+        np.testing.assert_array_equal(loc, 0.0)
+        np.testing.assert_array_equal(scale, 1.0)
+
+    def test_scales_independent_of_run_seed(self):
+        """Scales use a fixed key, so they are identical across sampler seeds."""
+        task = PriorOnlyTask(_all_kinds_priors())
+        a = NumpyroSampler(task, NumpyroSamplerConfig(seed=1))._latent_coordinates()
+        b = NumpyroSampler(task, NumpyroSamplerConfig(seed=2))._latent_coordinates()
+        np.testing.assert_array_equal(a[1], b[1])
+        np.testing.assert_array_equal(a[2], b[2])
+
+
+@pytest.mark.slow
+class TestPriorOnlySampling:
+    """With the likelihood off, default-path draws must follow the priors."""
+
+    def test_draws_match_declared_priors(self):
+        from scipy import stats
+
+        priors = PriorDict(
+            {
+                'g1': Uniform(-0.1, 0.1),
+                'v': Gaussian(200.0, 30.0),
+                'c': TruncatedNormal(0.5, 0.3, 0.1, 0.99),
+                'r': LogNormal(-1.0, 0.5),
+                'th': CircularUniform(np.pi),
+            }
+        )
+        truth = {
+            'g1': stats.uniform(-0.1, 0.2),
+            'v': stats.norm(200, 30),
+            'c': stats.truncnorm((0.1 - 0.5) / 0.3, (0.99 - 0.5) / 0.3, 0.5, 0.3),
+            'r': stats.lognorm(0.5, scale=np.exp(-1.0)),
+            'th': stats.uniform(0, np.pi),
+        }
+        task = PriorOnlyTask(priors)
+        config = NumpyroSamplerConfig(
+            n_warmup=500,
+            n_samples=4000,
+            n_chains=2,
+            seed=0,
+            progress=False,
+            chain_method='sequential',
+        )
+        result = NumpyroSampler(task, config).run()
+
+        # hard prior walls were the divergence source; none remain
+        assert result.diagnostics['n_divergences'] == 0
+        # KS on ESS-thinned draws; alpha 1e-3 per parameter gives a 0.5%
+        # false-alarm budget over 5 checks. A Normal(0, 1) latent fails every
+        # one at p < 1e-30 (measured 2026-12-22 on this prior set, 2 x 10000
+        # draws).
+        for i, name in enumerate(task.sampled_names):
+            x = np.asarray(result.samples[:, i])
+            if name == 'th':
+                x = np.mod(x, np.pi)
+            ess = result.diagnostics['ess'][name]
+            step = max(1, int(np.ceil(len(x) / ess)))
+            p = stats.kstest(x[::step], truth[name].cdf).pvalue
+            assert p > 1e-3, f"{name}: KS p={p:.2e} vs declared prior"
 
 
 class TestGradientScaling:
@@ -345,31 +547,26 @@ class TestGradientScaling:
 
         task, true_pars = joint_model_task
 
-        # Get prior-based scales
+        # latent z -> physical theta exactly as the sampler maps it
         config = NumpyroSamplerConfig(reparam_strategy=ReparamStrategy.PRIOR)
         sampler = NumpyroSampler(task, config)
-        scales = sampler._compute_reparam_scales()
-
-        # Build function that computes log_posterior in z-space
+        transform, loc, scale = sampler._latent_coordinates()
+        names = task.sampled_names
         log_posterior_fn = task.get_log_posterior_fn()
 
         def log_prob_z(z_dict):
-            """Log posterior as function of latent z values."""
-            theta_physical = []
-            for name in task.sampled_names:
-                loc, scale = scales[name]
-                z = z_dict[name]
-                theta_physical.append(loc + scale * z)
-            theta = jnp.stack(theta_physical)
-            return log_posterior_fn(theta)
+            """Sampled log density as a function of the latent z values."""
+            z = jnp.stack([z_dict[n] for n in names])
+            eta = jnp.asarray(loc) + jnp.asarray(scale) * z
+            return log_posterior_fn(transform.inverse(eta)) + transform.log_jacobian(
+                eta
+            )
 
-        # Convert TRUE parameters to z-space (not z=0)
-        # Near the mode, gradients should be moderate
-        z_true = {}
-        for name in task.sampled_names:
-            loc, scale = scales[name]
-            theta_true = true_pars[name]
-            z_true[name] = jnp.array((theta_true - loc) / scale)
+        # TRUE parameters in z-space (not z=0); near the mode, gradients
+        # should be moderate
+        theta_true = np.array([true_pars[n] for n in names], dtype=np.float64)
+        z_vec = (transform.forward(theta_true) - loc) / scale
+        z_true = {n: jnp.array(z_vec[i]) for i, n in enumerate(names)}
 
         grad_fn = jax.grad(log_prob_z)
         grads = grad_fn(z_true)
