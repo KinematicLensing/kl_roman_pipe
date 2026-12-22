@@ -388,12 +388,13 @@ Sources of disagreement that are NOT bugs — inherent differences between imple
 | **Thickness model** | imap, cube, grism | TBD | geko: Hubble q0 axis ratio (oblate spheroid). kl_pipe: sech^2 vertical profile with h_over_r. |
 | **Flux normalization** | imap, cube, grism | <0.5% | geko `flux_to_Ie()` depends on `ellip` which depends on q0. Coupled to thickness model. |
 | **Spectral integration** | cube, grism | <0.1% | geko: Gaussian CDF integration. kl_pipe: Gaussian evaluation at bin centers with spectral oversampling. |
-| **Bilinear interpolation** | grism only | <0.1% | kl_pipe: `map_coordinates` with pull semantics. geko: direct Gaussian placement. |
+| **Dispersion-axis kernel** | grism only | <0.1% | kl_pipe: `RenderConfig.line_kernel` (keys6 default adds no broadening; tent adds (fine px)²/6 along λ). geko: direct Gaussian placement. |
+| **Line-spread function** | cube, grism | not yet measured | `render_geko.py` adds a Roman LSF (σ_inst = c / (2.355 R), R = 461 λ[µm]) in quadrature to the line width; kl_pipe has no LSF. geko lines are broader; match the LSF on both sides (or remove it from geko) before comparing line widths. |
 | **PSF convolution** | cube, grism | identical if same PSF | Both use per-slice FFT convolution. |
 | **Coordinate precision** | all | <1e-6 | Pixel vs arcsec grids, float64 throughout. |
 
-Dispersion model and LSF differences are eliminated by the Roman wrapper (forces geko to
-use the same linear dispersion and R(lambda) as kl_pipe).
+Dispersion-model differences are eliminated by the Roman wrapper (forces geko to use the
+same linear dispersion as kl_pipe). The LSF is not: see the table row above.
 
 **Bottom line**: dominant expected systematic is intensity rendering (~0.5-1%). Primary
 tier tolerances (1% max residual) should be achievable for velocity/intensity maps; grism
@@ -419,6 +420,10 @@ See also: `GRISM_VALIDATION_RISKS.md` for risk assessment and fallback strategie
   The naive formula `Ie = flux/(2*pi*re^2*q)` is ~2x wrong for n=1; must use `flux_to_Ie`.
 - **Dispersion model**: geko uses JWST 4th-order polynomial, but our Roman wrapper
   bypasses this and sets linear dispersion matching kl_pipe. Not a cross-code difference.
+- **Output units**: geko renders flux/pixel, the kl_pipe convention; no conversion
+  (`render_geko.py`, save step).
+- **Velocity sign**: `Va = vcirc` with the `% 360` PA mapping preserves the sign reversal;
+  no explicit sign test exists.
 - **Grid centering**: Centroids agree to <0.01 pix after square→rect crop. argmax can
   differ by 1 pixel on even-sized grids (flat-topped center); use centroids for validation.
 
