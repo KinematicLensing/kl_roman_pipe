@@ -8,7 +8,8 @@ orders of magnitude.
 
 Key Features
 ------------
-- **Z-score reparameterization**: Automatic scaling to O(1) latent space
+- **Z-score reparameterization**: Automatic scaling to O(1) latent space in
+  unconstrained coordinates (no prior-truncation walls)
 - **Dense mass matrix**: Handles parameter correlations
 - **R-hat and ESS diagnostics**: Built-in convergence assessment
 - **Multi-chain support**: Sequential, parallel, or vectorized execution
@@ -16,15 +17,17 @@ Key Features
 Architecture
 ------------
 The sampler wraps the existing JAX log-posterior from InferenceTask using
-``numpyro.factor()``. The Z-score reparameterization samples in a standardized
-latent space (all parameters ~N(0,1)), then transforms to physical space
-before evaluating the likelihood.
+``numpyro.factor()``. Each sampled parameter is mapped to the real line by the
+prior-support bijection of ``UnconstrainingTransform`` (eta), and eta is
+standardized by the prior's own location and spread in those coordinates
+(z = (eta - loc) / scale). The latent z sites carry an improper flat density;
+the factor adds the task log posterior (prior + likelihood) plus the
+transform's log-Jacobian, so the sampled density in physical coordinates is
+exactly the task posterior.
 
 .. note::
-   This sampler uses ``task.get_log_posterior_fn()`` which INCLUDES priors.
-   The latent Normal(0,1) variables are purely for numerical conditioning,
-   not for specifying priors. Do not add informative numpyro.sample() calls
-   as this would double-count the prior.
+   The latent sites must stay flat. Any proper distribution on them (e.g. a
+   ``Normal(0, 1)``) multiplies the posterior by an extra prior.
 
 References
 ----------
@@ -33,7 +36,6 @@ NumPyro documentation: https://num.pyro.ai/
 
 from __future__ import annotations
 
-import math
 import time
 import warnings
 from typing import Dict, Optional, Callable, Tuple, TYPE_CHECKING
@@ -45,107 +47,59 @@ import jax.random as random
 
 from kl_pipe.sampling.base import Sampler, SamplerResult
 from kl_pipe.sampling.configs import NumpyroSamplerConfig, ReparamStrategy
-from kl_pipe.priors import (
-    Prior,
-    CircularUniform,
-    ConditionalLogNormal,
-    Gaussian,
-    TruncatedNormal,
-    TruncatedNormalMixture,
-    TruncatedLogNormal,
-    Uniform,
-    LogUniform,
-    LogNormal,
-)
+from kl_pipe.sampling.transforms import UnconstrainingTransform
 
 if TYPE_CHECKING:
+    from kl_pipe.priors import PriorDict
     from kl_pipe.sampling.task import InferenceTask, LaplacePreconditioner
 
 
-def compute_reparam_scales(
-    prior: Prior, name: str, parent_loc: Optional[float] = None
-) -> Tuple[float, float]:
+def compute_latent_scales(
+    priors: 'PriorDict',
+    transform: UnconstrainingTransform,
+    strategy: ReparamStrategy,
+    n_draws: int = 4096,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Compute (loc, scale) for Z-score reparameterization.
+    Compute per-parameter (loc, scale) of the latent z-score in eta coordinates.
 
-    Maps each prior type to appropriate centering and scaling values
-    so that sampling in z ~ N(0,1) explores the prior support efficiently.
+    ``eta = transform.forward(theta)`` and ``z = (eta - loc) / scale``. These
+    set numerical conditioning only; they never enter the target density.
 
     Parameters
     ----------
-    prior : Prior
-        The prior distribution for this parameter.
-    name : str
-        Parameter name (for error messages).
+    priors : PriorDict
+        Priors of the sampled parameters.
+    transform : UnconstrainingTransform
+        Bijection from the prior supports to the real line.
+    strategy : ReparamStrategy
+        ``PRIOR``: mean and standard deviation of prior draws mapped to eta
+        (fixed key, so scales are identical across runs). ``NONE``: loc 0,
+        scale 1 (sample eta directly).
+    n_draws : int
+        Number of prior draws for the ``PRIOR`` moments.
 
     Returns
     -------
-    loc : float
-        Center point in physical space.
-    scale : float
-        Characteristic scale in physical space.
-
-    Notes
-    -----
-    For bounded priors (Uniform, TruncatedNormal), the bounds are still
-    enforced by the prior log_prob returning -inf outside support.
-    The scaling just ensures the sampler starts in the right ballpark.
+    loc, scale : np.ndarray
+        Shape ``(n_sampled,)`` each, in eta coordinates.
     """
-    if isinstance(prior, Gaussian):
-        # Standard case: use prior parameters directly
-        return float(prior.mu), float(prior.sigma)
-
-    elif isinstance(prior, TruncatedNormal):
-        # Use the UNDERLYING Gaussian parameters
-        # The truncation is enforced by prior.log_prob() returning -inf
-        return float(prior.mu), float(prior.sigma)
-
-    elif isinstance(prior, Uniform):
-        # Center at midpoint, scale so ±2σ approximately covers the range
-        loc = (prior.low + prior.high) / 2
-        scale = (prior.high - prior.low) / 4  # 4σ spans the range
-        return float(loc), float(scale)
-
-    elif isinstance(prior, LogNormal):
-        # center at the distribution mean, scale = its standard deviation
-        return prior.mean, prior.std
-
-    elif isinstance(prior, LogUniform):
-        # Work in log-space conceptually
-        # Geometric mean as center
-        log_mid = (jnp.log(prior.low) + jnp.log(prior.high)) / 2
-        log_scale = (jnp.log(prior.high) - jnp.log(prior.low)) / 4
-        return float(jnp.exp(log_mid)), float(jnp.exp(log_mid) * log_scale)
-
-    elif isinstance(prior, TruncatedLogNormal):
-        # underlying log-normal moments; truncation is enforced by log_prob
-        median = float(math.exp(prior.mu))
-        return median, median * float(prior.sigma)
-
-    elif isinstance(prior, TruncatedNormalMixture):
-        # weighted mean and total mixture spread; this is a conditioning
-        # hint, so a single centre for a bimodal prior is adequate
-        rec = prior.to_dict()
-        return float(rec['loc']), float(rec['scale'])
-
-    elif isinstance(prior, ConditionalLogNormal):
-        # centre on the parent's own centre scaled by the median ratio; the
-        # parent is sampled, so this is a static stand-in for conditioning
-        # only, not part of the density
-        if parent_loc is None:
-            raise ValueError(
-                f"conditional prior '{name}' needs its parent's centre to "
-                f"compute a reparameterization scale; pass parent_loc"
-            )
-        loc = float(prior.ratio_median * parent_loc)
-        return loc, loc * float(prior.sigma_ratio)
-
-    elif isinstance(prior, CircularUniform):
-        # centre at the half-period; 4 sigma spans one period
-        return float(prior.period / 2), float(prior.period / 4)
-
-    else:
-        raise TypeError(f"Unknown prior type for '{name}': {type(prior)}")
+    n = len(priors.sampled_names)
+    if strategy == ReparamStrategy.NONE:
+        return np.zeros(n), np.ones(n)
+    if strategy != ReparamStrategy.PRIOR:
+        raise ValueError(f"Unknown reparam strategy: {strategy}")
+    draws = np.asarray(priors.sample(random.PRNGKey(0), n_draws), dtype=np.float64)
+    eta, _ = transform.forward_clipped(draws, u_margin=1e-6)
+    loc = eta.mean(axis=0)
+    scale = eta.std(axis=0)
+    bad = ~np.isfinite(loc) | ~np.isfinite(scale) | (scale <= 0)
+    if bad.any():
+        names = [priors.sampled_names[i] for i in np.where(bad)[0]]
+        raise ValueError(
+            f"prior draws give a non-finite or zero latent scale for {names}"
+        )
+    return loc, scale
 
 
 # Chunk size for the end-of-sampling log-posterior evaluation. Every
@@ -154,6 +108,29 @@ def compute_reparam_scales(
 # production fit, so the transient peak is chunk_size x that: 16 keeps it
 # under ~0.3 GiB, which packed GPU workers can always satisfy.
 _LOG_PROB_CHUNK_SIZE = 16
+
+
+def _build_potential_fn(
+    log_posterior_fn: Callable,
+    transform: Optional[UnconstrainingTransform],
+) -> Callable:
+    """NUTS potential (negative log target) of the preconditioned path.
+
+    Physical theta when ``transform`` is None; unconstrained eta otherwise,
+    with the log-Jacobian so the physical-space posterior is unchanged.
+    """
+    if transform is None:
+
+        def potential_fn(theta):
+            return -log_posterior_fn(theta)
+
+    else:
+
+        def potential_fn(eta):
+            theta = transform.inverse(eta)
+            return -log_posterior_fn(theta) - transform.log_jacobian(eta)
+
+    return potential_fn
 
 
 def _batched_log_posterior_chunked(
@@ -258,9 +235,11 @@ class NumpyroSampler(Sampler):
     NumPyro gradient-based sampler with Z-score reparameterization.
 
     This sampler wraps the existing JAX log-posterior using numpyro.factor()
-    and applies automatic Z-score reparameterization to normalize parameter
-    scales. This is critical for joint models where gradients can vary by
-    10^4+ across parameters.
+    and samples flat latent z-scores of unconstrained coordinates (see the
+    module docstring), which normalizes parameter scales and removes the
+    prior-truncation walls. The sampled density is exactly the task
+    posterior. Normalized scales matter for joint models where gradients can
+    vary by 10^4+ across parameters.
 
     Advantages over BlackJAX
     ------------------------
@@ -333,55 +312,31 @@ class NumpyroSampler(Sampler):
         # == 'laplace' and none is supplied, run() computes one.
         self._preconditioner = preconditioner
 
-    def _compute_reparam_scales(self) -> Dict[str, Tuple[float, float]]:
-        """
-        Compute reparameterization scales based on config strategy.
-
-        Returns
-        -------
-        dict
-            Mapping from parameter name to (loc, scale) tuple.
-        """
-        strategy = self.config.reparam_strategy
-
-        if strategy == ReparamStrategy.NONE:
-            # No reparameterization: identity transform
-            return {name: (0.0, 1.0) for name in self.task.sampled_names}
-
-        elif strategy == ReparamStrategy.PRIOR:
-            # Use prior statistics. Topological order so a conditional prior's
-            # parent already has a centre when the child is reached.
-            priors = self.task.priors
-            parents = priors.conditional_parents
-            scales = {}
-            for name in priors.topological_order:
-                prior = priors.get_prior(name)
-                parent = parents.get(name)
-                scales[name] = compute_reparam_scales(
-                    prior,
-                    name,
-                    parent_loc=None if parent is None else scales[parent][0],
-                )
-            return scales
-
-        else:
-            raise ValueError(f"Unknown reparam strategy: {strategy}")
+    def _latent_coordinates(
+        self,
+    ) -> Tuple[UnconstrainingTransform, np.ndarray, np.ndarray]:
+        """Unconstraining transform and latent (loc, scale) in eta coordinates."""
+        transform = UnconstrainingTransform.from_priors(self.task.priors)
+        loc, scale = compute_latent_scales(
+            self.task.priors, transform, self.config.reparam_strategy
+        )
+        return transform, loc, scale
 
     def _build_numpyro_model(
         self,
-        reparam_scales: Dict[str, Tuple[float, float]],
+        transform: UnconstrainingTransform,
+        loc: np.ndarray,
+        scale: np.ndarray,
     ) -> Callable:
         """
-        Build NumPyro model that wraps task's log_posterior.
-
-        IMPORTANT: Uses task.get_log_posterior_fn() which INCLUDES the prior.
-        We sample from uninformative Normal(0,1) in latent space purely for
-        numerical conditioning - the actual prior is in the task's log_prob.
+        Build the NumPyro model whose density is exactly the task posterior.
 
         Parameters
         ----------
-        reparam_scales : dict
-            Mapping from parameter name to (loc, scale) for Z-score transform.
+        transform : UnconstrainingTransform
+            Bijection from prior supports to the real line.
+        loc, scale : np.ndarray
+            Latent z-score location and scale in eta coordinates.
 
         Returns
         -------
@@ -391,84 +346,64 @@ class NumpyroSampler(Sampler):
         import numpyro
         import numpyro.distributions as dist
 
-        task = self.task
-        log_posterior_fn = task.get_log_posterior_fn()
-        sampled_names = task.sampled_names
+        log_posterior_fn = self.task.get_log_posterior_fn()
+        sampled_names = self.task.sampled_names
+        loc = jnp.asarray(loc)
+        scale = jnp.asarray(scale)
+        flat = dist.ImproperUniform(dist.constraints.real, (), ())
 
         def model():
-            theta_physical = []
-
-            for name in sampled_names:
-                loc, scale = reparam_scales[name]
-
-                # Sample in latent space - this is NOT the prior!
-                # Using improper flat "prior" in z-space; actual prior in log_posterior
-                z = numpyro.sample(f"_z_{name}", dist.Normal(0.0, 1.0))
-
-                # Transform to physical space
-                param = loc + scale * z
-
-                # Store as deterministic for output
-                numpyro.deterministic(name, param)
-                theta_physical.append(param)
-
-            # Stack into theta array (in sampled_names order, which matches task)
-            theta = jnp.stack(theta_physical)
-
-            # Evaluate log posterior (includes both likelihood AND prior)
-            log_post = log_posterior_fn(theta)
-
-            # Add to model via factor
-            numpyro.factor("log_posterior", log_post)
+            z = jnp.stack(
+                [numpyro.sample(f"_z_{name}", flat) for name in sampled_names]
+            )
+            eta = loc + scale * z
+            theta = transform.inverse(eta)
+            for i, name in enumerate(sampled_names):
+                numpyro.deterministic(name, theta[i])
+            # dtheta/dz = dtheta/deta * scale; the constant scale factor is
+            # dropped, the eta Jacobian is not
+            numpyro.factor(
+                "log_posterior",
+                log_posterior_fn(theta) + transform.log_jacobian(eta),
+            )
 
         return model
 
     def _get_init_params(
         self,
         rng_key: jax.Array,
-        reparam_scales: Dict[str, Tuple[float, float]],
     ) -> Optional[Dict[str, jnp.ndarray]]:
         """
-        Get initial parameters for MCMC chains.
+        Get initial latent z values for the MCMC chains.
 
         Parameters
         ----------
         rng_key : jax.Array
             Random key.
-        reparam_scales : dict
-            Mapping from parameter name to (loc, scale).
 
         Returns
         -------
         dict or None
-            Initial values for latent z parameters. Returns None to let
-            NumPyro initialize from the prior (which is Normal(0,1) for z).
+            Initial values for the latent z sites, or None for numpyro's
+            ``init_to_uniform`` (z uniform in (-2, 2), i.e. within two prior
+            standard deviations of the prior mean in eta coordinates).
         """
         init_strategy = self.config.init_strategy
         sampled_names = self.task.sampled_names
 
-        # For 'prior' strategy with our setup, z~N(0,1) IS the prior in latent space
-        # So we can just let NumPyro initialize from its prior
         if init_strategy == 'prior':
-            # Let NumPyro handle initialization from the model's prior
-            # Since we sample z ~ Normal(0, 1), this is equivalent to prior init
             return None
 
         elif init_strategy == 'median':
-            # Start at z=0 (which maps to prior means in physical space)
-            init_params = {}
-            for name in sampled_names:
-                init_params[f"_z_{name}"] = jnp.array(0.0)
-            return init_params
+            # z = 0 is the prior mean in eta coordinates
+            return {f"_z_{name}": jnp.array(0.0) for name in sampled_names}
 
         elif init_strategy == 'jitter':
-            # Small random perturbation around z=0
             keys = random.split(rng_key, len(sampled_names))
-            init_params = {}
-            for i, name in enumerate(sampled_names):
-                z_init = 0.1 * random.normal(keys[i], ())
-                init_params[f"_z_{name}"] = z_init
-            return init_params
+            return {
+                f"_z_{name}": 0.1 * random.normal(keys[i], ())
+                for i, name in enumerate(sampled_names)
+            }
 
         else:
             raise ValueError(f"Unknown init_strategy: {init_strategy}")
@@ -486,8 +421,8 @@ class NumpyroSampler(Sampler):
         ----------
         mcmc : numpyro.infer.MCMC
             Completed MCMC run.
-        reparam_scales : dict
-            The scales used for reparameterization.
+        reparam_scales : dict or None
+            Latent (loc, scale) per parameter, in eta coordinates.
 
         Returns
         -------
@@ -671,11 +606,12 @@ class NumpyroSampler(Sampler):
         rng_key = random.PRNGKey(seed)
         rng_key, init_key, sample_key = random.split(rng_key, 3)
 
-        # Compute reparameterization scales
-        self._reparam_scales = self._compute_reparam_scales()
-
-        # Build model
-        model = self._build_numpyro_model(self._reparam_scales)
+        transform, latent_loc, latent_scale = self._latent_coordinates()
+        self._reparam_scales = {
+            name: (float(latent_loc[i]), float(latent_scale[i]))
+            for i, name in enumerate(self.task.sampled_names)
+        }
+        model = self._build_numpyro_model(transform, latent_loc, latent_scale)
 
         # Setup NUTS kernel
         kernel = NUTS(
@@ -698,7 +634,7 @@ class NumpyroSampler(Sampler):
         )
 
         # Get initial parameters
-        init_params = self._get_init_params(init_key, self._reparam_scales)
+        init_params = self._get_init_params(init_key)
 
         # Run MCMC
         mcmc.run(
@@ -712,23 +648,24 @@ class NumpyroSampler(Sampler):
             ),
         )
 
-        # Extract samples (physical space via deterministic nodes)
-        samples_dict = mcmc.get_samples(group_by_chain=False)
-
-        # Build samples array in sampled_names order
-        n_total_samples = self.config.n_samples * self.config.n_chains
-        samples_list = []
+        # physical-space samples from the deterministic sites, (chain, draw, param)
+        grouped_dict = mcmc.get_samples(group_by_chain=True)
         for name in self.task.sampled_names:
-            # the model registers a deterministic site (physical space) for
-            # every sampled name, so it is always present; assert rather than
-            # silently reconstructing from the _z_ latents.
-            assert name in samples_dict, (
+            assert name in grouped_dict, (
                 f"expected deterministic site '{name}' missing from numpyro "
                 f"samples; model construction changed?"
             )
-            samples_list.append(np.array(samples_dict[name]).flatten())
-
-        samples = np.column_stack(samples_list)
+        grouped = np.stack(
+            [np.asarray(grouped_dict[n]) for n in self.task.sampled_names], axis=-1
+        )
+        if transform.is_periodic.any():
+            # periodic dims: one contiguous branch centred on the circular mean
+            # so the linear r-hat, ESS, mean and std describe the posterior
+            per = np.where(transform.is_periodic, transform._periods_full, 1.0)
+            ang = 2.0 * np.pi * grouped.reshape(-1, grouped.shape[-1]) / per
+            center = np.angle(np.exp(1j * ang).mean(axis=0)) * per / (2.0 * np.pi)
+            grouped = transform.wrap_about(grouped, center)
+        samples = grouped.reshape(-1, grouped.shape[-1])
 
         # Compute log probabilities for samples (chunked to bound peak memory;
         # see _batched_log_posterior_chunked).
@@ -736,8 +673,15 @@ class NumpyroSampler(Sampler):
             self.task._log_posterior_jittable, samples
         )
 
-        # Collect diagnostics
-        diagnostics = self._collect_diagnostics(mcmc, self._reparam_scales)
+        samples_by_chain = {
+            name: grouped[:, :, i] for i, name in enumerate(self.task.sampled_names)
+        }
+        diagnostics = self._collect_diagnostics(
+            mcmc, self._reparam_scales, samples_by_chain=samples_by_chain
+        )
+        diagnostics['latent_kinds'] = dict(
+            zip(self.task.sampled_names, transform.kind_names)
+        )
 
         # Compute acceptance fraction
         acceptance_fraction = diagnostics.get('mean_accept_prob', None)
@@ -816,19 +760,11 @@ class NumpyroSampler(Sampler):
 
             transform = UnconstrainingTransform.from_priors(self.task.priors)
 
+        potential_fn = _build_potential_fn(log_posterior_fn, transform)
         if transform is None:
-
-            def potential_fn(theta):
-                return -log_posterior_fn(theta)
-
             inv_mass = jnp.asarray(pre.inverse_mass_matrix)
             theta_map = jnp.asarray(pre.map_point)
         else:
-
-            def potential_fn(eta):
-                theta = transform.inverse(eta)
-                return -log_posterior_fn(theta) - transform.log_jacobian(eta)
-
             eta_map, clipped = transform.forward_clipped(
                 np.asarray(pre.map_point), u_margin=1e-6
             )

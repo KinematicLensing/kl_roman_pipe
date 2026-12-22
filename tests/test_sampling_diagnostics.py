@@ -769,7 +769,9 @@ class TestSamplerComparison:
             step_size = diag.get('step_size', None)
             print(f"Divergences: {n_div}")
             if step_size is not None:
-                print(f"Step size: {step_size:.4f}")
+                print(
+                    f"Step size: {np.array2string(np.asarray(step_size), precision=4)}"
+                )
 
         # =====================================================================
         # Generate Comparison Diagnostics (all three samplers)
