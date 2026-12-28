@@ -315,7 +315,7 @@ return 0.0  # could silently corrupt a likelihood calculation
 
 ### Recommended Sampler: NumPyro
 
-Use `numpyro` for production. Two coordinate paths: with `precondition='laplace'` (the ensemble production setting) sampling runs in `UnconstrainingTransform` coordinates with the MAP-Hessian Laplace metric as the initial dense mass matrix (re-adapted during warmup when `adapt_mass=True`); without preconditioning it falls back to a Z-score reparameterization (prior loc/scale) with dense mass adaptation. Both handle the multi-scale gradients (intensity ~10^4x larger than velocity).
+Use `numpyro` for production. Two coordinate paths: with `precondition='laplace'` (the ensemble production setting) sampling runs in `UnconstrainingTransform` coordinates with the MAP-Hessian Laplace metric as the initial dense mass matrix (re-adapted during warmup when `adapt_mass=True`); without preconditioning it samples flat latent z-scores of the same unconstrained coordinates (prior mean/std in those coordinates) with dense mass adaptation; the latent sites must stay flat (a proper `Normal(0,1)` there would multiply in an extra prior). Both handle the multi-scale gradients (intensity ~10^4x larger than velocity).
 
 | Sampler | Gradients | Evidence | Multi-chain | Status |
 |---------|-----------|----------|-------------|--------|

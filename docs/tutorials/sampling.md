@@ -172,10 +172,11 @@ evidences `Z1`, `Z2`, the Bayes factor is `exp(log Z1 - log Z2)`.
 ## Section 3: Gradient-based NUTS with NumPyro (recommended)
 
 NumPyro's NUTS uses the gradients JAX provides, adapts a (dense) mass matrix, and
-reports R-hat / ESS across chains. Its **Z-score reparameterization** rescales
-each parameter by its prior so the sampler sees O(1) gradients, which is what
-makes it robust when parameters span very different scales (intensity ~1e2-1e4,
-velocity ~1e2, shear ~1e-2).
+reports R-hat / ESS across chains. Its **Z-score reparameterization** maps each
+bounded parameter to the real line and rescales it by its prior, so the sampler
+sees O(1) gradients and no prior-truncation walls. This is what makes it robust
+when parameters span very different scales (intensity ~1e2-1e4, velocity ~1e2,
+shear ~1e-2). The sampled density is exactly the posterior.
 
 ```{code-cell} python
 config_numpyro = NumpyroSamplerConfig(
@@ -205,8 +206,9 @@ print("divergences:", result_numpyro.diagnostics.get('n_divergences', 0))
 
 ### Reparameterization strategies
 
-`reparam_strategy` controls the Z-score scaling: `'prior'` (default, uses prior
-mean/std) or `'none'` (sample in physical space; only if parameters are already
+`reparam_strategy` controls the Z-score scaling: `'prior'` (default, uses the
+prior's mean/std in unconstrained coordinates) or `'none'` (sample the
+unconstrained coordinates unscaled; only if parameters are already
 well-scaled). Set it on `NumpyroSamplerConfig(reparam_strategy=...)`. For
 posterior-informed conditioning (a MAP-based mass matrix that also captures
 parameter correlations), use `InferenceTask.laplace_preconditioner` instead.

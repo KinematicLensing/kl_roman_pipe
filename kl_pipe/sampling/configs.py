@@ -184,19 +184,21 @@ class ReparamStrategy(str, Enum):
     """
     Strategy for numerical conditioning in gradient-based samplers.
 
-    The Z-score reparameterization transforms sampling to a standardized
-    latent space where all parameters have O(1) scale. This is critical
+    The Z-score reparameterization samples flat latent z-scores of
+    unconstrained coordinates (``UnconstrainingTransform``), so all parameters
+    have O(1) scale and no prior-truncation walls. It never changes the
+    sampled density. This is critical
     for joint models where gradients can vary by 10^4+ across parameters.
 
     Attributes
     ----------
     NONE : str
-        Sample directly in physical space. Fast startup but may have
-        poor conditioning for multi-scale problems.
+        Sample the unconstrained coordinates directly (loc 0, scale 1).
+        Poor conditioning for multi-scale problems.
     PRIOR : str
-        Use prior mean/std for Z-score transform. Default choice.
-        Fast, requires no pre-computation, works well when prior
-        roughly matches posterior scale.
+        Z-score by the prior's mean/std in unconstrained coordinates.
+        Default choice; works well when the prior roughly matches the
+        posterior scale.
 
     For posterior-informed conditioning (a MAP-based mass matrix that also
     captures parameter correlations) use ``InferenceTask.laplace_preconditioner``
@@ -240,8 +242,9 @@ class NumpyroSamplerConfig(BaseSamplerConfig):
     reparam_strategy : ReparamStrategy
         Numerical conditioning strategy:
 
-        - 'none': Sample in physical space (no transform)
-        - 'prior': Z-score using prior mean/std (default, fast)
+        - 'none': Sample unconstrained coordinates without z-scoring
+        - 'prior': Z-score by the prior mean/std in unconstrained
+          coordinates (default)
 
         For posterior-informed conditioning, use
         ``InferenceTask.laplace_preconditioner`` instead.
@@ -277,9 +280,11 @@ class NumpyroSamplerConfig(BaseSamplerConfig):
     init_strategy : str
         Initialization strategy:
 
-        - 'prior': Sample initial positions from prior (default)
-        - 'median': Start at prior medians
-        - 'jitter': Prior median with small random perturbation
+        - 'prior': latent z uniform in (-2, 2), i.e. within two prior
+          standard deviations of the prior mean in unconstrained
+          coordinates (default)
+        - 'median': Start at z = 0 (prior mean in unconstrained coordinates)
+        - 'jitter': z = 0 with a N(0, 0.1) perturbation
 
     Examples
     --------
