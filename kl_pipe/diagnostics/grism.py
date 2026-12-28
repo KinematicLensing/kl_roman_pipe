@@ -569,3 +569,51 @@ def plot_analytic_slice_comparison(
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
     return out_path
+
+
+def plot_slice_convergence_by_kernel(
+    out_path,
+    convergence: dict,
+    guide_anchor_n: int,
+    scene_note: str = '',
+):
+    """Slice-vs-analytic residual against the number of wavelength slices.
+
+    Parameters
+    ----------
+    out_path : path-like
+        Output PNG path (parent directories are created).
+    convergence : dict
+        ``{line_kernel: {n_lambda: max|slice - analytic| / peak}}``; each
+        kernel is compared with the analytic deposit on the same kernel.
+    guide_anchor_n : int
+        Slice count at which an ``n^-2`` guide line is anchored to the
+        keys6 curve (choose one in the asymptotic regime).
+    scene_note : str
+        Text block describing the scene, drawn in the lower left.
+
+    Returns
+    -------
+    Path
+        The written figure path.
+    """
+    styles = {'keys6': dict(color='C0', ls='-'), 'tent': dict(color='C3', ls='--')}
+    fig, ax = plt.subplots(figsize=(5.5, 4.2))
+    for kern, conv in convergence.items():
+        ns = np.array(sorted(conv))
+        ax.loglog(ns, [conv[n] for n in ns], 'o', label=kern, **styles.get(kern, {}))
+    ref = convergence['keys6']
+    ns = np.array(sorted(ref))
+    guide = ref[guide_anchor_n] * (ns / guide_anchor_n) ** -2.0
+    ax.loglog(ns, guide, color='0.5', lw=1, ls=':', label=r'$\propto n_\lambda^{-2}$')
+    ax.set_xlabel(r'wavelength slices $n_\lambda$')
+    ax.set_ylabel(r'max |slice $-$ analytic| / peak')
+    ax.legend(loc='upper right', fontsize=9)
+    if scene_note:
+        ax.text(0.03, 0.03, scene_note, transform=ax.transAxes, fontsize=7, va='bottom')
+    fig.tight_layout()
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+    return out_path

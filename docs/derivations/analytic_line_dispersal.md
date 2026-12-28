@@ -1,7 +1,9 @@
 # Analytic per-spaxel line dispersal: derivation and design audit
 
 Status: shipped and the default dispersal path as of 2026-07-07 (sections
-12-13). Derivation validated by standalone prototype (section 11);
+12-13). Since 2026-12-11 the default dispersion-axis interpolation kernel is
+the Keys 6-point cubic (`RenderConfig.line_kernel='keys6'`, section 14); the
+tent derivation below is the `line_kernel='tent'` option. Derivation validated by standalone prototype (section 11);
 literature search found no prior art (section 12). Companion to the wavelength-grid production rule
 and the two-tier grid / analytic dispersal follow-ups in
 docs/plans/PRODUCTION_SPEEDUPS.md (section 7).
@@ -511,3 +513,75 @@ shared-cube operator's advantage collapses at production settings:
 slice shared at n=151/os=5 is 322.3 ms on the 4-roll gradient vs 310.5
 per-roll (the 2.9x A3 win was measured at n=25/os=3 and does not
 transfer -- the operator grows to ~7.5M nonzeros per roll).
+
+## 14. Keys6 interpolation kernel (2026-12-11)
+
+**Why the tent is not physics.** The fine grid holds point samples of the
+surface brightness (`source.py` evaluates the profiles at X, Y); the PSF and
+the detector-pixel response are applied after dispersal by FFT. Linear
+interpolation of point samples convolves the deposit with the tent, adding
+(fine px)^2 / 6 of variance along the dispersion axis only (uniform-phase
+mean; the per-phase excess is the Gaussian average of f(1 - f), f the
+fractional position). At os = 3, D = 1.1 nm/px, Halpha z = 1 that is
+~34 km/s in quadrature to sigma_v. Because the blur acts along one detector
+axis it is also a shape change: Fisher-projected against an ideal
+band-limited kernel, a flagship scene (S/N 150) moved g1 by up to 0.35
+sigma (cos i 0.3, sigma_v 5-15 km/s). Mock-on-mock fits cancel it (mock and
+model share the kernel); real data and independent renderers do not.
+Experiments: `experiments/sweverett/dispersal_fix/results.md`.
+
+**Kernel.** Keys (1981, IEEE TASSP 29, 1153) 6-point cubic convolution:
+piecewise cubic on integer knots, C1, reproduces cubics, so the deposited
+line has exactly the physical variance sigma_s^2 (tested:
+`TestDepositedLineWidth`). Kernel-only bias in the flagship scene <= 0.008
+sigma (Catmull-Rom, the 4-point member, <= 0.11 sigma).
+
+**Closed form.** K(u) = sum_{j=-3..3} alpha_j (u - j)_+^3 + beta_j (u - j)_+^2
+with alpha = (-1, 8, -23, 32, -23, 8, -1) / 12 and
+beta = (1, -4, 5, 0, -5, 4, -1) / 12 (jumps of K''' / 6 and K'' / 2). With
+Psi_m(z) = E[(z + Z)_+^m], Z standard normal,
+(G_sigma * (. - j)_+^m)(u) = sigma^m Psi_m((u - j) / sigma), where
+Psi_2 = (z^2 + 1) Phi + z phi and Psi_3 = (z^3 + 3z) Phi + (z^2 + 2) phi.
+Splitting Psi_m = P_m(z) H(z) + R_m(z) with P_m(z) = E[(z + Z)^m] and
+H(0) = 1/2, the P_m H terms sum to K(u) + sigma^2 / 2 K''(u) (K'' averaged
+at knots), evaluated directly; the remainders
+R_3 = -(|z|^3 + 3|z|) Phi_c(|z|) + (z^2 + 2) phi(z) and
+R_2 = sign(z) [-(z^2 + 1) Phi_c(|z|) + |z| phi(z)] are bounded and decay
+like phi(z) poly(z), so float32 never differences large terms. Taps and
+knots share one integer lattice: one erfc and one exp per lattice point and
+a fixed banded stencil (a matmul), the same special-function count as the
+tent. Accuracy: 4e-15 vs 40-digit quadrature (fp64), 5e-7 at unit peak
+(fp32); flux sums to 1; autodiff matches finite differences.
+
+**Slice path and continuum.** `disperse_cube` resamples each slice with the
+separable 6 x 6-tap keys6 interpolant (bilinear for `'tent'`), so the
+analytic deposit stays the exact n_lambda -> infinity limit of the
+shift-and-add (`test_diagnostic_slice_convergence_by_kernel`: n^-2
+convergence to 1e-6 of peak at n = 1601 for both kernels). The continuum
+trace kernel integrates T(lambda(s)) K(m - s) with the same K. The
+shared-cube group operator (rotation fused into the sampling) keeps its
+Catmull-Rom weights (also zero added variance).
+
+**Windows.** Half-widths add the kernel support: global
+ceil(max over z of |lambda_line - lambda_ref| s + lambda v_max / c s
++ 4 sigma_s,max) + support + 1; local ceil(6 sigma_s,max) + support + 1;
+support 3 (keys6) or 1 (tent).
+
+**Cost (open).** Native implementation, production census likelihood on a
+GH200, value_and_grad, global window: float32 keys6/tent 1.28x (batch 1),
+2.15x (16), 2.69x (64); float64 1.16x (1), 1.71x (16). An earlier
+monkeypatched benchmark that reported parity did not exercise the kernel in
+the timed graph and is withdrawn. Reformulations are being measured
+(`experiments/sweverett/dispersal_fix/results.md`).
+
+**Float32.** The truncated-power form loses precision as sigma^3 (1.2e-4 of
+peak at sigma_s 2.6). On each unit lattice interval the kernel is an exact
+cubic, so Gauss-Legendre quadrature (8 nodes) against the Gaussian is O(1)
+term by term; float32 uses it for sigma_s >= 0.4 (quadrature error <= 7e-10
+of peak there) and the closed form below. Float32 image error: 1.2-1.8e-7 of
+peak for sigma_s >= 0.4, 6.5e-7 below (tent 1.2-6e-7). Float64 uses the
+closed form everywhere.
+
+**Provenance.** Ensemble specs carry `model.render.line_kernel` (default
+keys6) for mock and fit renders; a run dir whose resolved spec predates the
+key is rebuilt with `'tent'` (the kernel those fits used), with a warning.

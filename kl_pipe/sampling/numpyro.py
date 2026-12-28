@@ -8,7 +8,8 @@ orders of magnitude.
 
 Key Features
 ------------
-- **Z-score reparameterization**: Automatic scaling to O(1) latent space
+- **Z-score reparameterization**: Automatic scaling to O(1) latent space in
+  unconstrained coordinates (no prior-truncation walls)
 - **Dense mass matrix**: Handles parameter correlations
 - **R-hat and ESS diagnostics**: Built-in convergence assessment
 - **Multi-chain support**: Sequential, parallel, or vectorized execution
@@ -16,15 +17,17 @@ Key Features
 Architecture
 ------------
 The sampler wraps the existing JAX log-posterior from InferenceTask using
-``numpyro.factor()``. The Z-score reparameterization samples in a standardized
-latent space (all parameters ~N(0,1)), then transforms to physical space
-before evaluating the likelihood.
+``numpyro.factor()``. Each sampled parameter is mapped to the real line by the
+prior-support bijection of ``UnconstrainingTransform`` (eta), and eta is
+standardized by the prior's own location and spread in those coordinates
+(z = (eta - loc) / scale). The latent z sites carry an improper flat density;
+the factor adds the task log posterior (prior + likelihood) plus the
+transform's log-Jacobian, so the sampled density in physical coordinates is
+exactly the task posterior.
 
 .. note::
-   This sampler uses ``task.get_log_posterior_fn()`` which INCLUDES priors.
-   The latent Normal(0,1) variables are purely for numerical conditioning,
-   not for specifying priors. Do not add informative numpyro.sample() calls
-   as this would double-count the prior.
+   The latent sites must stay flat. Any proper distribution on them (e.g. a
+   ``Normal(0, 1)``) multiplies the posterior by an extra prior.
 
 References
 ----------
@@ -33,7 +36,6 @@ NumPyro documentation: https://num.pyro.ai/
 
 from __future__ import annotations
 
-import math
 import time
 import warnings
 from typing import Dict, Optional, Callable, Tuple, TYPE_CHECKING
@@ -45,112 +47,90 @@ import jax.random as random
 
 from kl_pipe.sampling.base import Sampler, SamplerResult
 from kl_pipe.sampling.configs import NumpyroSamplerConfig, ReparamStrategy
-from kl_pipe.priors import (
-    Prior,
-    ConditionalLogNormal,
-    Gaussian,
-    TruncatedNormal,
-    TruncatedNormalMixture,
-    TruncatedLogNormal,
-    Uniform,
-    LogUniform,
-    LogNormal,
-)
+from kl_pipe.sampling.transforms import UnconstrainingTransform
 
 if TYPE_CHECKING:
+    from kl_pipe.priors import PriorDict
     from kl_pipe.sampling.task import InferenceTask, LaplacePreconditioner
 
 
-def compute_reparam_scales(
-    prior: Prior, name: str, parent_loc: Optional[float] = None
-) -> Tuple[float, float]:
+def compute_latent_scales(
+    priors: 'PriorDict',
+    transform: UnconstrainingTransform,
+    strategy: ReparamStrategy,
+    n_draws: int = 4096,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Compute (loc, scale) for Z-score reparameterization.
+    Compute per-parameter (loc, scale) of the latent z-score in eta coordinates.
 
-    Maps each prior type to appropriate centering and scaling values
-    so that sampling in z ~ N(0,1) explores the prior support efficiently.
+    ``eta = transform.forward(theta)`` and ``z = (eta - loc) / scale``. These
+    set numerical conditioning only; they never enter the target density.
 
     Parameters
     ----------
-    prior : Prior
-        The prior distribution for this parameter.
-    name : str
-        Parameter name (for error messages).
+    priors : PriorDict
+        Priors of the sampled parameters.
+    transform : UnconstrainingTransform
+        Bijection from the prior supports to the real line.
+    strategy : ReparamStrategy
+        ``PRIOR``: mean and standard deviation of prior draws mapped to eta
+        (fixed key, so scales are identical across runs). ``NONE``: loc 0,
+        scale 1 (sample eta directly).
+    n_draws : int
+        Number of prior draws for the ``PRIOR`` moments.
 
     Returns
     -------
-    loc : float
-        Center point in physical space.
-    scale : float
-        Characteristic scale in physical space.
-
-    Notes
-    -----
-    For bounded priors (Uniform, TruncatedNormal), the bounds are still
-    enforced by the prior log_prob returning -inf outside support.
-    The scaling just ensures the sampler starts in the right ballpark.
+    loc, scale : np.ndarray
+        Shape ``(n_sampled,)`` each, in eta coordinates.
     """
-    if isinstance(prior, Gaussian):
-        # Standard case: use prior parameters directly
-        return float(prior.mu), float(prior.sigma)
+    n = len(priors.sampled_names)
+    if strategy == ReparamStrategy.NONE:
+        return np.zeros(n), np.ones(n)
+    if strategy != ReparamStrategy.PRIOR:
+        raise ValueError(f"Unknown reparam strategy: {strategy}")
+    draws = np.asarray(priors.sample(random.PRNGKey(0), n_draws), dtype=np.float64)
+    eta, _ = transform.forward_clipped(draws, u_margin=1e-6)
+    loc = eta.mean(axis=0)
+    scale = eta.std(axis=0)
+    bad = ~np.isfinite(loc) | ~np.isfinite(scale) | (scale <= 0)
+    if bad.any():
+        names = [priors.sampled_names[i] for i in np.where(bad)[0]]
+        raise ValueError(
+            f"prior draws give a non-finite or zero latent scale for {names}"
+        )
+    return loc, scale
 
-    elif isinstance(prior, TruncatedNormal):
-        # Use the UNDERLYING Gaussian parameters
-        # The truncation is enforced by prior.log_prob() returning -inf
-        return float(prior.mu), float(prior.sigma)
 
-    elif isinstance(prior, Uniform):
-        # Center at midpoint, scale so ±2σ approximately covers the range
-        loc = (prior.low + prior.high) / 2
-        scale = (prior.high - prior.low) / 4  # 4σ spans the range
-        return float(loc), float(scale)
+# Chunk size for the end-of-sampling log-posterior evaluation. Every
+# intermediate of the vmapped likelihood (render grids, dispersal tensors)
+# carries the chunk as a batch dimension, ~12-20 MB per sample on the
+# production fit, so the transient peak is chunk_size x that: 16 keeps it
+# under ~0.3 GiB, which packed GPU workers can always satisfy.
+_LOG_PROB_CHUNK_SIZE = 16
 
-    elif isinstance(prior, LogNormal):
-        # center at the distribution mean, scale = its standard deviation
-        return prior.mean, prior.std
 
-    elif isinstance(prior, LogUniform):
-        # Work in log-space conceptually
-        # Geometric mean as center
-        log_mid = (jnp.log(prior.low) + jnp.log(prior.high)) / 2
-        log_scale = (jnp.log(prior.high) - jnp.log(prior.low)) / 4
-        return float(jnp.exp(log_mid)), float(jnp.exp(log_mid) * log_scale)
+def _build_potential_fn(
+    log_posterior_fn: Callable,
+    transform: Optional[UnconstrainingTransform],
+) -> Callable:
+    """NUTS potential (negative log target) of the preconditioned path.
 
-    elif isinstance(prior, TruncatedLogNormal):
-        # underlying log-normal moments; truncation is enforced by log_prob
-        median = float(math.exp(prior.mu))
-        return median, median * float(prior.sigma)
+    Physical theta when ``transform`` is None; unconstrained eta otherwise,
+    with the log-Jacobian so the physical-space posterior is unchanged.
+    """
+    if transform is None:
 
-    elif isinstance(prior, TruncatedNormalMixture):
-        # weighted mean and total mixture spread; this is a conditioning
-        # hint, so a single centre for a bimodal prior is adequate
-        rec = prior.to_dict()
-        return float(rec['loc']), float(rec['scale'])
-
-    elif isinstance(prior, ConditionalLogNormal):
-        # centre on the parent's own centre scaled by the median ratio; the
-        # parent is sampled, so this is a static stand-in for conditioning
-        # only, not part of the density
-        if parent_loc is None:
-            raise ValueError(
-                f"conditional prior '{name}' needs its parent's centre to "
-                f"compute a reparameterization scale; pass parent_loc"
-            )
-        loc = float(prior.ratio_median * parent_loc)
-        return loc, loc * float(prior.sigma_ratio)
+        def potential_fn(theta):
+            return -log_posterior_fn(theta)
 
     else:
-        raise TypeError(f"Unknown prior type for '{name}': {type(prior)}")
 
+        def potential_fn(eta):
+            theta = transform.inverse(eta)
+            return -log_posterior_fn(theta) - transform.log_jacobian(eta)
 
-# Chunk size for end-of-sampling log-posterior evaluation. vmap-ing the full
-# log-posterior over ALL samples at once gives every intermediate in the
-# likelihood (notably the oversampled k-space FFT render grids) a batch
-# dimension equal to n_samples*n_chains -- a transient allocation that scales
-# with the total sample count and spikes to tens of GB at the end of a large
-# run, triggering an OOM SIGKILL ("zsh: killed" at 100%). Evaluating in fixed
-# chunks bounds the peak to ~chunk-size evaluations regardless of sample count.
-_LOG_PROB_CHUNK_SIZE = 256
+    return potential_fn
 
 
 def _batched_log_posterior_chunked(
@@ -186,14 +166,80 @@ def _batched_log_posterior_chunked(
     return np.concatenate(out)
 
 
+def pooled_window_metric(
+    warmup_draws: np.ndarray, n_warmup: int
+) -> Tuple[np.ndarray, Tuple[int, int]]:
+    """Regularized covariance of every chain's draws in the last mass-matrix
+    window of numpyro's adaptation schedule for ``n_warmup``.
+
+    ``warmup_draws`` has shape (n_chains, n_warmup, p) in sampling coordinates.
+    The regularization is the one numpyro applies per chain (Stan: shrink the
+    sample covariance toward 1e-3 I with weight 5 / (n + 5)), so the pooled
+    matrix differs from a chain's adapted metric only by the pooling. Returns
+    the symmetric matrix and the (start, stop) window.
+    """
+    from numpyro.infer.hmc_util import build_adaptation_schedule
+
+    windows = build_adaptation_schedule(n_warmup)
+    if len(windows) < 3:
+        raise ValueError(
+            f"n_warmup={n_warmup} gives the adaptation schedule "
+            f"{[(w.start, w.end) for w in windows]} with no mass-matrix window; "
+            "the pooled warmup metric needs at least three windows"
+        )
+    lo, hi = windows[-2].start, windows[-2].end + 1
+    draws = np.asarray(warmup_draws, dtype=np.float64)
+    if draws.ndim != 3 or draws.shape[1] != n_warmup:
+        raise ValueError(
+            f"warmup_draws must have shape (n_chains, {n_warmup}, p), got {draws.shape}"
+        )
+    p = draws.shape[2]
+    pooled = draws[:, lo:hi].reshape(-1, p)
+    n = pooled.shape[0]
+    cov = np.cov(pooled, rowvar=False)
+    metric = (n / (n + 5.0)) * cov + 1e-3 * (5.0 / (n + 5.0)) * np.eye(p)
+    return 0.5 * (metric + metric.T), (lo, hi)
+
+
+def metric_mismatch(a: np.ndarray, m: np.ndarray) -> float:
+    """sqrt(max / min generalized eigenvalue) of metric ``a`` relative to ``m``
+    (1 when they agree)."""
+    ws, Vs = np.linalg.eigh(m)
+    minus_half = (Vs / np.sqrt(ws)) @ Vs.T
+    lam = np.linalg.eigvalsh(minus_half @ a @ minus_half)
+    return float(np.sqrt(lam.max() / lam.min()))
+
+
+def _e_bfmi(energy: np.ndarray, n_chains: int) -> np.ndarray:
+    """Energy Bayesian fraction of missing information per chain.
+
+    ``energy`` is the per-draw Hamiltonian energy, chain-major and flat
+    (n_chains * n_draws,). Values below ~0.3 flag momentum resampling that
+    cannot traverse the marginal energy distribution (heavy tails, funnels).
+    """
+    e = np.asarray(energy, dtype=np.float64)
+    if e.size % n_chains != 0:
+        raise ValueError(
+            f"energy has {e.size} draws, not divisible by n_chains={n_chains}"
+        )
+    e = e.reshape(n_chains, -1)
+    if e.shape[1] < 2:
+        raise ValueError("E-BFMI needs at least 2 draws per chain")
+    num = np.sum(np.diff(e, axis=1) ** 2, axis=1)
+    den = np.sum((e - e.mean(axis=1, keepdims=True)) ** 2, axis=1)
+    return num / den
+
+
 class NumpyroSampler(Sampler):
     """
     NumPyro gradient-based sampler with Z-score reparameterization.
 
     This sampler wraps the existing JAX log-posterior using numpyro.factor()
-    and applies automatic Z-score reparameterization to normalize parameter
-    scales. This is critical for joint models where gradients can vary by
-    10^4+ across parameters.
+    and samples flat latent z-scores of unconstrained coordinates (see the
+    module docstring), which normalizes parameter scales and removes the
+    prior-truncation walls. The sampled density is exactly the task
+    posterior. Normalized scales matter for joint models where gradients can
+    vary by 10^4+ across parameters.
 
     Advantages over BlackJAX
     ------------------------
@@ -266,55 +312,31 @@ class NumpyroSampler(Sampler):
         # == 'laplace' and none is supplied, run() computes one.
         self._preconditioner = preconditioner
 
-    def _compute_reparam_scales(self) -> Dict[str, Tuple[float, float]]:
-        """
-        Compute reparameterization scales based on config strategy.
-
-        Returns
-        -------
-        dict
-            Mapping from parameter name to (loc, scale) tuple.
-        """
-        strategy = self.config.reparam_strategy
-
-        if strategy == ReparamStrategy.NONE:
-            # No reparameterization: identity transform
-            return {name: (0.0, 1.0) for name in self.task.sampled_names}
-
-        elif strategy == ReparamStrategy.PRIOR:
-            # Use prior statistics. Topological order so a conditional prior's
-            # parent already has a centre when the child is reached.
-            priors = self.task.priors
-            parents = priors.conditional_parents
-            scales = {}
-            for name in priors.topological_order:
-                prior = priors.get_prior(name)
-                parent = parents.get(name)
-                scales[name] = compute_reparam_scales(
-                    prior,
-                    name,
-                    parent_loc=None if parent is None else scales[parent][0],
-                )
-            return scales
-
-        else:
-            raise ValueError(f"Unknown reparam strategy: {strategy}")
+    def _latent_coordinates(
+        self,
+    ) -> Tuple[UnconstrainingTransform, np.ndarray, np.ndarray]:
+        """Unconstraining transform and latent (loc, scale) in eta coordinates."""
+        transform = UnconstrainingTransform.from_priors(self.task.priors)
+        loc, scale = compute_latent_scales(
+            self.task.priors, transform, self.config.reparam_strategy
+        )
+        return transform, loc, scale
 
     def _build_numpyro_model(
         self,
-        reparam_scales: Dict[str, Tuple[float, float]],
+        transform: UnconstrainingTransform,
+        loc: np.ndarray,
+        scale: np.ndarray,
     ) -> Callable:
         """
-        Build NumPyro model that wraps task's log_posterior.
-
-        IMPORTANT: Uses task.get_log_posterior_fn() which INCLUDES the prior.
-        We sample from uninformative Normal(0,1) in latent space purely for
-        numerical conditioning - the actual prior is in the task's log_prob.
+        Build the NumPyro model whose density is exactly the task posterior.
 
         Parameters
         ----------
-        reparam_scales : dict
-            Mapping from parameter name to (loc, scale) for Z-score transform.
+        transform : UnconstrainingTransform
+            Bijection from prior supports to the real line.
+        loc, scale : np.ndarray
+            Latent z-score location and scale in eta coordinates.
 
         Returns
         -------
@@ -324,84 +346,64 @@ class NumpyroSampler(Sampler):
         import numpyro
         import numpyro.distributions as dist
 
-        task = self.task
-        log_posterior_fn = task.get_log_posterior_fn()
-        sampled_names = task.sampled_names
+        log_posterior_fn = self.task.get_log_posterior_fn()
+        sampled_names = self.task.sampled_names
+        loc = jnp.asarray(loc)
+        scale = jnp.asarray(scale)
+        flat = dist.ImproperUniform(dist.constraints.real, (), ())
 
         def model():
-            theta_physical = []
-
-            for name in sampled_names:
-                loc, scale = reparam_scales[name]
-
-                # Sample in latent space - this is NOT the prior!
-                # Using improper flat "prior" in z-space; actual prior in log_posterior
-                z = numpyro.sample(f"_z_{name}", dist.Normal(0.0, 1.0))
-
-                # Transform to physical space
-                param = loc + scale * z
-
-                # Store as deterministic for output
-                numpyro.deterministic(name, param)
-                theta_physical.append(param)
-
-            # Stack into theta array (in sampled_names order, which matches task)
-            theta = jnp.stack(theta_physical)
-
-            # Evaluate log posterior (includes both likelihood AND prior)
-            log_post = log_posterior_fn(theta)
-
-            # Add to model via factor
-            numpyro.factor("log_posterior", log_post)
+            z = jnp.stack(
+                [numpyro.sample(f"_z_{name}", flat) for name in sampled_names]
+            )
+            eta = loc + scale * z
+            theta = transform.inverse(eta)
+            for i, name in enumerate(sampled_names):
+                numpyro.deterministic(name, theta[i])
+            # dtheta/dz = dtheta/deta * scale; the constant scale factor is
+            # dropped, the eta Jacobian is not
+            numpyro.factor(
+                "log_posterior",
+                log_posterior_fn(theta) + transform.log_jacobian(eta),
+            )
 
         return model
 
     def _get_init_params(
         self,
         rng_key: jax.Array,
-        reparam_scales: Dict[str, Tuple[float, float]],
     ) -> Optional[Dict[str, jnp.ndarray]]:
         """
-        Get initial parameters for MCMC chains.
+        Get initial latent z values for the MCMC chains.
 
         Parameters
         ----------
         rng_key : jax.Array
             Random key.
-        reparam_scales : dict
-            Mapping from parameter name to (loc, scale).
 
         Returns
         -------
         dict or None
-            Initial values for latent z parameters. Returns None to let
-            NumPyro initialize from the prior (which is Normal(0,1) for z).
+            Initial values for the latent z sites, or None for numpyro's
+            ``init_to_uniform`` (z uniform in (-2, 2), i.e. within two prior
+            standard deviations of the prior mean in eta coordinates).
         """
         init_strategy = self.config.init_strategy
         sampled_names = self.task.sampled_names
 
-        # For 'prior' strategy with our setup, z~N(0,1) IS the prior in latent space
-        # So we can just let NumPyro initialize from its prior
         if init_strategy == 'prior':
-            # Let NumPyro handle initialization from the model's prior
-            # Since we sample z ~ Normal(0, 1), this is equivalent to prior init
             return None
 
         elif init_strategy == 'median':
-            # Start at z=0 (which maps to prior means in physical space)
-            init_params = {}
-            for name in sampled_names:
-                init_params[f"_z_{name}"] = jnp.array(0.0)
-            return init_params
+            # z = 0 is the prior mean in eta coordinates
+            return {f"_z_{name}": jnp.array(0.0) for name in sampled_names}
 
         elif init_strategy == 'jitter':
-            # Small random perturbation around z=0
             keys = random.split(rng_key, len(sampled_names))
-            init_params = {}
-            for i, name in enumerate(sampled_names):
-                z_init = 0.1 * random.normal(keys[i], ())
-                init_params[f"_z_{name}"] = z_init
-            return init_params
+            return {
+                f"_z_{name}": 0.1 * random.normal(keys[i], ())
+                for i, name in enumerate(sampled_names)
+            }
 
         else:
             raise ValueError(f"Unknown init_strategy: {init_strategy}")
@@ -419,8 +421,8 @@ class NumpyroSampler(Sampler):
         ----------
         mcmc : numpyro.infer.MCMC
             Completed MCMC run.
-        reparam_scales : dict
-            The scales used for reparameterization.
+        reparam_scales : dict or None
+            Latent (loc, scale) per parameter, in eta coordinates.
 
         Returns
         -------
@@ -475,10 +477,19 @@ class NumpyroSampler(Sampler):
         else:
             mean_tree_depth = None
 
-        # Step size from last state
+        # Hamiltonian energy per draw (chain-major) -> E-BFMI per chain
+        energy = extra_fields.get('energy', None)
+        e_bfmi = None
+        if energy is not None:
+            energy = np.asarray(energy)
+            e_bfmi = _e_bfmi(energy, self.config.n_chains)
+
+        # adapted step size, one entry per chain
         try:
-            step_size = float(mcmc.last_state.adapt_state.step_size)
-        except (AttributeError, TypeError):
+            step_size = np.atleast_1d(
+                np.asarray(mcmc.last_state.adapt_state.step_size, dtype=np.float64)
+            )
+        except AttributeError:
             step_size = None
 
         diagnostics = {
@@ -494,7 +505,9 @@ class NumpyroSampler(Sampler):
             # Tree depth / steps
             'num_steps': num_steps,
             'mean_tree_depth': mean_tree_depth,
-            # Adaptation
+            # energy / adaptation
+            'energy': energy,
+            'e_bfmi': e_bfmi,
             'step_size': step_size,
             # Convergence diagnostics
             'r_hat': r_hat,
@@ -593,11 +606,12 @@ class NumpyroSampler(Sampler):
         rng_key = random.PRNGKey(seed)
         rng_key, init_key, sample_key = random.split(rng_key, 3)
 
-        # Compute reparameterization scales
-        self._reparam_scales = self._compute_reparam_scales()
-
-        # Build model
-        model = self._build_numpyro_model(self._reparam_scales)
+        transform, latent_loc, latent_scale = self._latent_coordinates()
+        self._reparam_scales = {
+            name: (float(latent_loc[i]), float(latent_scale[i]))
+            for i, name in enumerate(self.task.sampled_names)
+        }
+        model = self._build_numpyro_model(transform, latent_loc, latent_scale)
 
         # Setup NUTS kernel
         kernel = NUTS(
@@ -620,7 +634,7 @@ class NumpyroSampler(Sampler):
         )
 
         # Get initial parameters
-        init_params = self._get_init_params(init_key, self._reparam_scales)
+        init_params = self._get_init_params(init_key)
 
         # Run MCMC
         mcmc.run(
@@ -634,23 +648,24 @@ class NumpyroSampler(Sampler):
             ),
         )
 
-        # Extract samples (physical space via deterministic nodes)
-        samples_dict = mcmc.get_samples(group_by_chain=False)
-
-        # Build samples array in sampled_names order
-        n_total_samples = self.config.n_samples * self.config.n_chains
-        samples_list = []
+        # physical-space samples from the deterministic sites, (chain, draw, param)
+        grouped_dict = mcmc.get_samples(group_by_chain=True)
         for name in self.task.sampled_names:
-            # the model registers a deterministic site (physical space) for
-            # every sampled name, so it is always present; assert rather than
-            # silently reconstructing from the _z_ latents.
-            assert name in samples_dict, (
+            assert name in grouped_dict, (
                 f"expected deterministic site '{name}' missing from numpyro "
                 f"samples; model construction changed?"
             )
-            samples_list.append(np.array(samples_dict[name]).flatten())
-
-        samples = np.column_stack(samples_list)
+        grouped = np.stack(
+            [np.asarray(grouped_dict[n]) for n in self.task.sampled_names], axis=-1
+        )
+        if transform.is_periodic.any():
+            # periodic dims: one contiguous branch centred on the circular mean
+            # so the linear r-hat, ESS, mean and std describe the posterior
+            per = np.where(transform.is_periodic, transform._periods_full, 1.0)
+            ang = 2.0 * np.pi * grouped.reshape(-1, grouped.shape[-1]) / per
+            center = np.angle(np.exp(1j * ang).mean(axis=0)) * per / (2.0 * np.pi)
+            grouped = transform.wrap_about(grouped, center)
+        samples = grouped.reshape(-1, grouped.shape[-1])
 
         # Compute log probabilities for samples (chunked to bound peak memory;
         # see _batched_log_posterior_chunked).
@@ -658,8 +673,15 @@ class NumpyroSampler(Sampler):
             self.task._log_posterior_jittable, samples
         )
 
-        # Collect diagnostics
-        diagnostics = self._collect_diagnostics(mcmc, self._reparam_scales)
+        samples_by_chain = {
+            name: grouped[:, :, i] for i, name in enumerate(self.task.sampled_names)
+        }
+        diagnostics = self._collect_diagnostics(
+            mcmc, self._reparam_scales, samples_by_chain=samples_by_chain
+        )
+        diagnostics['latent_kinds'] = dict(
+            zip(self.task.sampled_names, transform.kind_names)
+        )
 
         # Compute acceptance fraction
         acceptance_fraction = diagnostics.get('mean_accept_prob', None)
@@ -672,6 +694,7 @@ class NumpyroSampler(Sampler):
         # Build metadata
         elapsed = time.time() - start_time
         metadata = {
+            'backend': 'numpyro',
             'sampler': 'numpyro',
             'algorithm': 'nuts',
             'elapsed_seconds': elapsed,
@@ -708,6 +731,8 @@ class NumpyroSampler(Sampler):
         """
         from numpyro.infer import MCMC, NUTS
 
+        from kl_pipe.sampling.initialization import chain_inits
+
         start_time = time.time()
         seed = self.config.seed if self.config.seed is not None else int(time.time())
 
@@ -735,19 +760,11 @@ class NumpyroSampler(Sampler):
 
             transform = UnconstrainingTransform.from_priors(self.task.priors)
 
+        potential_fn = _build_potential_fn(log_posterior_fn, transform)
         if transform is None:
-
-            def potential_fn(theta):
-                return -log_posterior_fn(theta)
-
             inv_mass = jnp.asarray(pre.inverse_mass_matrix)
             theta_map = jnp.asarray(pre.map_point)
         else:
-
-            def potential_fn(eta):
-                theta = transform.inverse(eta)
-                return -log_posterior_fn(theta) - transform.log_jacobian(eta)
-
             eta_map, clipped = transform.forward_clipped(
                 np.asarray(pre.map_point), u_margin=1e-6
             )
@@ -778,19 +795,22 @@ class NumpyroSampler(Sampler):
                 )
             inv_mass = jnp.asarray(donated)
 
-        # Init each chain at the MAP; jitter across chains (for n_chains > 1) by
-        # 1% of the per-dim posterior scale (sqrt of the mass-matrix diagonal).
+        # chain initial points in sampling coordinates: all at the MAP with a
+        # 1% metric-scale jitter, or one chain per competing MAP basin
         n_chains = self.config.n_chains
-        if n_chains == 1:
-            init_params = theta_map
-        else:
-            post_scale = jnp.sqrt(jnp.diag(inv_mass))
-            jit = (
-                0.01
-                * post_scale[None, :]
-                * random.normal(random.PRNGKey(seed), (n_chains, n_params))
+        init_params = jnp.asarray(
+            chain_inits(
+                pre,
+                np.asarray(inv_mass),
+                n_chains,
+                mode=self.config.chain_init,
+                seed=seed,
+                transform=transform,
+                max_margin=self.config.chain_init_max_margin,
             )
-            init_params = theta_map[None, :] + jit
+        )
+        if n_chains == 1:
+            init_params = init_params[0]
 
         kernel = NUTS(
             potential_fn=potential_fn,
@@ -814,24 +834,45 @@ class NumpyroSampler(Sampler):
             chain_method=chain_method,
             progress_bar=self.config.progress,
         )
-        mcmc.run(
-            random.PRNGKey(seed + 1),
-            init_params=init_params,
-            extra_fields=('diverging', 'accept_prob', 'num_steps', 'energy'),
-        )
+        two_stage: Optional[dict] = None
+        warmup_record: Optional[dict] = None
+        t_nuts = time.time()
+        if self.config.warmup_metric == 'pooled':
+            mcmc, two_stage = self._two_stage_warmup(
+                mcmc, potential_fn, init_params, n_chains, chain_method, seed
+            )
+        elif self.config.record_warmup:
+            mcmc, warmup_record = self._recorded_warmup_run(
+                mcmc, init_params, n_chains, seed
+            )
+        else:
+            mcmc.run(
+                random.PRNGKey(seed + 1),
+                init_params=init_params,
+                extra_fields=('diverging', 'accept_prob', 'num_steps', 'energy'),
+            )
+        # get_samples blocks on the device, so this closes the NUTS wall
+        samples = np.asarray(mcmc.get_samples())
+        nuts_wallclock_s = time.time() - t_nuts
 
         # potential_fn samples come back as a flat array in sampled_names
         # order; back-transform to physical coordinates if the chain ran in
         # unconstrained space.
-        samples = np.asarray(mcmc.get_samples())
         grouped = np.asarray(mcmc.get_samples(group_by_chain=True))
         if transform is not None:
             samples = np.asarray(transform.inverse(samples))
             grouped = np.asarray(transform.inverse(grouped))
+            if transform.is_periodic.any():
+                # periodic dims: one contiguous branch centred on the MAP so
+                # the linear r-hat, ESS, mean and std describe the posterior
+                samples = transform.wrap_about(samples, pre.map_point)
+                grouped = transform.wrap_about(grouped, pre.map_point)
 
+        t_lp = time.time()
         log_probs = _batched_log_posterior_chunked(
             self.task._log_posterior_jittable, samples
         )
+        logprob_wallclock_s = time.time() - t_lp
 
         samples_by_chain = {
             name: grouped[:, :, i] for i, name in enumerate(sampled_names)
@@ -843,12 +884,18 @@ class NumpyroSampler(Sampler):
             'method': 'laplace',
             'condition_number': pre.condition_number,
             'n_starts_converged': pre.n_starts_converged,
+            'n_negative_eigenvalues': pre.n_negative_eigenvalues,
+            'min_eigenvalue_ratio': pre.min_eigenvalue_ratio,
         }
         if self.config.precondition_adapt_mass:
             # final warmup-adapted metric (sampling coordinates): reusable as
             # a donor mass matrix for sibling fits and escalation reruns
             diagnostics['adapted_inverse_mass_matrix'] = np.asarray(
                 mcmc.last_state.adapt_state.inverse_mass_matrix
+            )
+        if two_stage is not None:
+            diagnostics['warmup_pooled_inverse_mass_matrix'] = two_stage.pop(
+                'pooled_inverse_mass_matrix'
             )
         if transform is not None:
             diagnostics['preconditioner']['unconstrained'] = {
@@ -863,6 +910,7 @@ class NumpyroSampler(Sampler):
 
         elapsed = time.time() - start_time
         metadata = {
+            'backend': 'numpyro',
             'sampler': 'numpyro',
             'algorithm': 'nuts',
             'elapsed_seconds': elapsed,
@@ -874,9 +922,20 @@ class NumpyroSampler(Sampler):
             'precondition': 'laplace',
             'precondition_unconstrained': transform is not None,
             'init_mass_donated': self.config.init_inverse_mass_matrix is not None,
+            'chain_init': self.config.chain_init,
             'chain_method': chain_method,
+            'warmup_metric': self.config.warmup_metric,
+            # NUTS = compile + warmup + sampling; log_prob = post-run batch
+            'nuts_wallclock_s': float(nuts_wallclock_s),
+            'logprob_wallclock_s': float(logprob_wallclock_s),
         }
-        return SamplerResult(
+        if two_stage is not None:
+            metadata.update(two_stage)
+        if warmup_record is not None:
+            metadata['warmup_wallclock_s'] = warmup_record.pop('warmup_wallclock_s')
+            metadata['sampling_wallclock_s'] = warmup_record.pop('sampling_wallclock_s')
+            diagnostics.update(warmup_record)
+        result = SamplerResult(
             samples=samples,
             log_prob=log_probs,
             param_names=self.task.sampled_names,
@@ -886,3 +945,272 @@ class NumpyroSampler(Sampler):
             diagnostics=diagnostics,
             metadata=metadata,
         )
+        # warm state kept for continue_sampling (more draws, no re-warmup)
+        self._continuation = {
+            'mcmc': mcmc,
+            'transform': transform,
+            'map_point': np.asarray(pre.map_point),
+            'grouped': grouped,
+            'result': result,
+            'n_chains': n_chains,
+            'chain_method': chain_method,
+        }
+        return result
+
+    def _two_stage_warmup(
+        self,
+        mcmc,
+        potential_fn: Callable,
+        init_params,
+        n_chains: int,
+        chain_method: str,
+        seed: int,
+    ):
+        """Pooled-metric warmup: run ``mcmc``'s adaptive warmup (stage 1),
+        pool the draws of its last mass-matrix window over chains into one
+        metric, and run a second NUTS from the stage-1 chain positions with
+        that metric
+        (``warmup_stage2_draws`` of warmup, then the production draws).
+
+        Returns the stage-2 ``MCMC`` (whose samples, extra fields and last
+        state feed the rest of the preconditioned path unchanged) and the
+        metadata of both stages.
+        """
+        from numpyro.infer import MCMC, NUTS
+
+        fields = ('diverging', 'accept_prob', 'num_steps', 'energy')
+        cfg = self.config
+        mcmc.warmup(
+            random.PRNGKey(seed + 1),
+            init_params=init_params,
+            collect_warmup=True,
+            extra_fields=fields,
+        )
+        draws = np.asarray(mcmc.get_samples(group_by_chain=True))
+        steps1 = np.asarray(mcmc.get_extra_fields(group_by_chain=True)['num_steps'])
+        state1 = mcmc.post_warmup_state
+        adapted = np.asarray(state1.adapt_state.inverse_mass_matrix)
+        if adapted.ndim == 2:
+            adapted = adapted[None]
+        metric, window = pooled_window_metric(draws, cfg.n_warmup)
+        eig_min = float(np.linalg.eigvalsh(metric).min())
+        if not np.isfinite(metric).all() or eig_min <= 0.0:
+            raise RuntimeError(
+                "pooled warmup metric is not a valid inverse mass matrix "
+                f"(min eigenvalue {eig_min:.3g})"
+            )
+        mismatch = [metric_mismatch(a, metric) for a in adapted]
+
+        kernel2 = NUTS(
+            potential_fn=potential_fn,
+            dense_mass=True,
+            inverse_mass_matrix=jnp.asarray(metric),
+            adapt_mass_matrix=cfg.warmup_stage2_adapt,
+            adapt_step_size=True,
+            max_tree_depth=cfg.max_tree_depth,
+            target_accept_prob=cfg.target_accept_prob,
+        )
+        mcmc2 = MCMC(
+            kernel2,
+            num_warmup=cfg.warmup_stage2_draws,
+            num_samples=cfg.n_samples,
+            num_chains=n_chains,
+            chain_method=chain_method,
+            progress_bar=cfg.progress,
+        )
+        # every chain resumes from where stage 1 left it
+        mcmc2.warmup(
+            random.PRNGKey(seed + 2),
+            init_params=jnp.asarray(state1.z),
+            collect_warmup=True,
+            extra_fields=fields,
+        )
+        steps2 = np.asarray(mcmc2.get_extra_fields(group_by_chain=True)['num_steps'])
+        mcmc2.run(random.PRNGKey(seed + 3), extra_fields=fields)
+        info = {
+            'warmup_metric': 'pooled',
+            'warmup_pooled_window': [int(window[0]), int(window[1])],
+            'warmup_stage1_steps': int(steps1.sum()),
+            'warmup_stage2_steps': int(steps2.sum()),
+            'warmup_stage2_draws': int(cfg.warmup_stage2_draws),
+            'warmup_stage2_adapt': bool(cfg.warmup_stage2_adapt),
+            # per-chain sqrt-kappa of the stage-1 adapted metric vs the pooled one
+            'warmup_chain_metric_mismatch': [float(m) for m in mismatch],
+            'pooled_inverse_mass_matrix': metric,
+        }
+        return mcmc2, info
+
+    def _recorded_warmup_run(self, mcmc, init_params, n_chains: int, seed: int):
+        """Single-stage adaptive warmup and sampling as two calls on one
+        ``MCMC``, recording the warmup trajectory and the wall split.
+
+        Returns ``mcmc`` (sampling draws and extra fields as in the one-call
+        path) and a dict of per-draw warmup arrays (chain-major, flat) plus
+        ``warmup_wallclock_s`` / ``sampling_wallclock_s``. The first call
+        also carries the JIT compile of the NUTS kernel.
+        """
+        fields = ('diverging', 'accept_prob', 'num_steps', 'energy')
+        t0 = time.time()
+        mcmc.warmup(
+            random.PRNGKey(seed + 1),
+            init_params=init_params,
+            collect_warmup=True,
+            extra_fields=fields + ('adapt_state.step_size',),
+        )
+        warm = mcmc.get_extra_fields()
+        warm = {k: np.asarray(v) for k, v in warm.items()}
+        t1 = time.time()
+        mcmc.run(random.PRNGKey(seed + 2), extra_fields=fields)
+        jax.block_until_ready(mcmc.last_state)
+        t2 = time.time()
+        return mcmc, {
+            'warmup_num_steps': warm['num_steps'],
+            'warmup_accept_prob': warm['accept_prob'],
+            'warmup_diverging': warm['diverging'],
+            'warmup_step_size': warm['adapt_state.step_size'],
+            'warmup_wallclock_s': float(t1 - t0),
+            'sampling_wallclock_s': float(t2 - t1),
+        }
+
+    def continue_sampling(self, n_samples: int) -> SamplerResult:
+        """Draw ``n_samples`` more per chain from the completed preconditioned
+        run's final state (position, step size, metric), with no warmup, and
+        return the union of all draws so far as one result.
+
+        The returned samples are chain-major (all draws of chain 0, then
+        chain 1, ...), r-hat/ESS are recomputed on the combined per-chain
+        draws, and the per-draw diagnostic arrays (divergences, acceptance,
+        leapfrog steps) are the first run's followed by the new draws'.
+        Repeatable: each call extends the same chains.
+        """
+        from numpyro.infer import MCMC
+
+        if getattr(self, '_continuation', None) is None:
+            raise RuntimeError(
+                "continue_sampling requires a completed preconditioned run "
+                "(precondition='laplace') on this sampler instance"
+            )
+        if (
+            not isinstance(n_samples, int)
+            or isinstance(n_samples, bool)
+            or n_samples < 1
+        ):
+            raise ValueError(f"n_samples must be a positive int, got {n_samples!r}")
+        c = self._continuation
+        start_time = time.time()
+        prev = c['result']
+        sampled_names = list(self.task.sampled_names)
+        n_params = len(sampled_names)
+
+        # one no-warmup MCMC object per block size, reused across blocks
+        block_mcmcs = c.setdefault('block_mcmcs', {})
+        mcmc = block_mcmcs.get(n_samples)
+        if mcmc is None:
+            mcmc = MCMC(
+                c['mcmc'].sampler,
+                num_warmup=0,
+                num_samples=n_samples,
+                num_chains=c['n_chains'],
+                chain_method=c['chain_method'],
+                progress_bar=self.config.progress,
+            )
+            block_mcmcs[n_samples] = mcmc
+        mcmc.post_warmup_state = c['mcmc'].last_state
+        mcmc.run(
+            c['mcmc'].last_state.rng_key,
+            extra_fields=('diverging', 'accept_prob', 'num_steps', 'energy'),
+        )
+
+        grouped_new = np.asarray(mcmc.get_samples(group_by_chain=True))
+        grouped_new = grouped_new.reshape(c['n_chains'], n_samples, n_params)
+        transform = c['transform']
+        if transform is not None:
+            grouped_new = np.asarray(transform.inverse(grouped_new))
+            if transform.is_periodic.any():
+                grouped_new = transform.wrap_about(grouped_new, c['map_point'])
+        grouped = np.concatenate([c['grouped'], grouped_new], axis=1)
+        samples = grouped.reshape(-1, n_params)
+        log_probs_new = _batched_log_posterior_chunked(
+            self.task._log_posterior_jittable, grouped_new.reshape(-1, n_params)
+        )
+        n_prev = c['grouped'].shape[1]
+        log_probs = np.concatenate(
+            [
+                np.asarray(prev.log_prob).reshape(c['n_chains'], n_prev),
+                log_probs_new.reshape(c['n_chains'], n_samples),
+            ],
+            axis=1,
+        ).reshape(-1)
+
+        samples_by_chain = {
+            name: grouped[:, :, i] for i, name in enumerate(sampled_names)
+        }
+        diagnostics = self._collect_diagnostics(
+            mcmc, reparam_scales=None, samples_by_chain=samples_by_chain
+        )
+        # per-draw arrays: first run's draws followed by the new draws
+        for key in ('diverging', 'accept_prob', 'num_steps', 'energy'):
+            old = prev.diagnostics.get(key)
+            new = diagnostics.get(key)
+            if old is None or new is None:
+                raise RuntimeError(f"continue_sampling: per-draw field '{key}' missing")
+            # chain-major on both sides: interleave per chain, not end to end
+            diagnostics[key] = np.concatenate(
+                [
+                    np.asarray(old).reshape(c['n_chains'], -1),
+                    np.asarray(new).reshape(c['n_chains'], -1),
+                ],
+                axis=1,
+            ).reshape(-1)
+        diagnostics['e_bfmi'] = _e_bfmi(diagnostics['energy'], c['n_chains'])
+        for key in (
+            'warmup_num_steps',
+            'warmup_accept_prob',
+            'warmup_diverging',
+            'warmup_step_size',
+        ):
+            if key in prev.diagnostics:
+                diagnostics[key] = prev.diagnostics[key]
+        diverging = diagnostics['diverging']
+        diagnostics['n_divergences'] = int(diverging.sum())
+        diagnostics['divergence_rate'] = (
+            float(diverging.mean()) if diverging.size else 0.0
+        )
+        diagnostics['mean_accept_prob'] = float(np.mean(diagnostics['accept_prob']))
+        diagnostics['mean_tree_depth'] = float(
+            np.log2(np.asarray(diagnostics['num_steps']) + 1).mean()
+        )
+        diagnostics['preconditioner'] = dict(prev.diagnostics['preconditioner'])
+        if self.config.precondition_adapt_mass:
+            diagnostics['adapted_inverse_mass_matrix'] = np.asarray(
+                mcmc.last_state.adapt_state.inverse_mass_matrix
+            )
+
+        r_hats = diagnostics.get('r_hat', {})
+        max_rhat = max(r_hats.values()) if r_hats else 1.0
+        converged = max_rhat < 1.1 and diagnostics['divergence_rate'] < 0.1
+        metadata = dict(prev.metadata)
+        metadata['elapsed_seconds'] = float(prev.metadata['elapsed_seconds']) + (
+            time.time() - start_time
+        )
+        metadata['n_samples_per_chain'] = int(grouped.shape[1])
+        metadata['continuations'] = int(prev.metadata.get('continuations', 0)) + 1
+        # nuts_wallclock_s stays the first run's; continuation blocks add here
+        metadata['continue_wallclock_s'] = float(
+            prev.metadata.get('continue_wallclock_s', 0.0)
+        ) + (time.time() - start_time)
+        metadata['continued_draws_per_chain'] = int(
+            prev.metadata.get('continued_draws_per_chain', 0)
+        ) + int(n_samples)
+        result = SamplerResult(
+            samples=samples,
+            log_prob=log_probs,
+            param_names=self.task.sampled_names,
+            fixed_params=self.task.fixed_params,
+            acceptance_fraction=diagnostics['mean_accept_prob'],
+            converged=converged,
+            diagnostics=diagnostics,
+            metadata=metadata,
+        )
+        self._continuation = dict(c, mcmc=mcmc, grouped=grouped, result=result)
+        return result

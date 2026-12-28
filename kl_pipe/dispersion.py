@@ -1,8 +1,8 @@
 """
 Grism dispersion: project 3D datacube onto 2D dispersed image.
 
-Uses pull-semantics map_coordinates for sub-pixel shifts.
-Fully differentiable via JAX bilinear interpolation.
+Sub-pixel shifts use pull semantics with a keys6 (default) or bilinear
+interpolant; the closed-form analytic line deposit uses the same kernel.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Tuple, Optional
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -92,7 +93,7 @@ class GrismPars:
             ``build_grism_obs``).
         line_lambdas_rest : tuple of float, optional
             Rest-frame wavelengths (nm) of lines to cover. If None, uses
-            H-alpha (656.28 nm).
+            H-alpha (``LINE_LAMBDAS['Halpha']``, vacuum).
         slice_width_kms : float, optional
             Wavelength slice width in velocity units (km/s). Mutually
             exclusive with ``n_lambda``; see ``build_grism_obs`` for the
@@ -101,7 +102,9 @@ class GrismPars:
         from kl_pipe.spectral import CubePars
 
         if line_lambdas_rest is None:
-            line_lambdas_rest = (656.28,)
+            from kl_pipe.lines import LINE_LAMBDAS
+
+            line_lambdas_rest = (LINE_LAMBDAS['Halpha'],)
 
         # observed wavelength range covering all lines + velocity window
         lam_obs = [(lam * (1.0 + z)) for lam in line_lambdas_rest]
@@ -140,17 +143,47 @@ class GrismPars:
         return (self.image_pars.Nrow, self.image_pars.Ncol)
 
 
+def _map_coordinates_keys6(img: jnp.ndarray, coords: jnp.ndarray) -> jnp.ndarray:
+    """Separable keys6 interpolation of ``img`` at ``coords`` (2, ...), zero outside.
+
+    The keys6 analogue of ``map_coordinates(order=1, mode='constant')``:
+    6 x 6 taps around each sample point, weights ``keys6_kernel`` of the
+    offsets (exact at integer coordinates, reproduces cubics).
+    """
+    nrow, ncol = img.shape
+    offs = jnp.arange(-2, 4)
+
+    def axis_taps(c):
+        base = jnp.floor(c)
+        taps = base[..., None] + offs
+        return taps.astype(jnp.int32), keys6_kernel(c[..., None] - taps)
+
+    rt, rw = axis_taps(coords[0])
+    ct, cw = axis_taps(coords[1])
+    rv = (rt >= 0) & (rt < nrow)
+    cv = (ct >= 0) & (ct < ncol)
+    vals = img[
+        jnp.clip(rt, 0, nrow - 1)[..., :, None], jnp.clip(ct, 0, ncol - 1)[..., None, :]
+    ]
+    vals = jnp.where(rv[..., :, None] & cv[..., None, :], vals, 0.0)
+    return jnp.einsum('...ij,...i,...j->...', vals, rw, cw)
+
+
 def disperse_cube(
     cube: jnp.ndarray,
     grism_pars: GrismPars,
     lambda_grid: jnp.ndarray,
     oversample: int = 1,
     image_rotation: float = 0.0,
+    line_kernel: str = 'keys6',
 ) -> jnp.ndarray:
     """Project 3D datacube onto 2D dispersed grism image.
 
-    Uses pull-semantics map_coordinates: [Y - dy, X - dx] shifts content
-    by (+dy, +dx). Fully differentiable via JAX bilinear interpolation.
+    Uses pull semantics: sampling at [Y - dy, X - dx] shifts content by
+    (+dy, +dx). Each slice is resampled with the ``line_kernel``
+    interpolant: keys6 (default; separable 6-point cubic convolution, no
+    added blur) or tent (bilinear, ``map_coordinates(order=1)``). Fully
+    differentiable.
 
     When ``image_rotation`` is nonzero, the input cube is interpreted as
     celestial-frame (built with ``image_rotation=0``) and the roll rotation
@@ -160,7 +193,7 @@ def disperse_cube(
     the detector-frame dispersed image with dispersion along the detector
     axis set by ``dispersion_angle_detector``. This is an exact change of
     variables from rotating model parameters into the detector frame before
-    cube assembly; only the bilinear interpolation error differs (rotated
+    cube assembly; only the interpolation error differs (rotated
     sample coordinates are fractional in both axes). Costs zero extra
     interpolation passes. Sign convention matches
     ``coordinates.rotate_position`` (celestial-to-detector).
@@ -195,6 +228,10 @@ def disperse_cube(
         coordinates (shared-cube pathway). ``0.0`` reproduces the classic
         detector-frame dispersion exactly. Must be a static Python float
         (read from frozen obs aux), not a traced value.
+    line_kernel : str, default 'keys6'
+        Slice resampling kernel, ``'keys6'`` or ``'tent'`` (bilinear). With
+        the analytic path on the same kernel, the analytic deposit is the
+        n_lambda -> infinity limit of this shift-and-add.
 
     Returns
     -------
@@ -202,6 +239,7 @@ def disperse_cube(
         Dispersed 2D image, shape matches the spatial dimensions of
         ``cube`` (fine when ``oversample > 1``).
     """
+    line_kernel_support(line_kernel)  # validates the name
     Nrow, Ncol, Nlam = cube.shape
     angle = grism_pars.dispersion_angle_detector
 
@@ -280,9 +318,12 @@ def disperse_cube(
                 ]
             )
 
-        shifted = jax.scipy.ndimage.map_coordinates(
-            cube[:, :, k], coords, order=1, mode='constant', cval=0.0
-        )
+        if line_kernel == 'keys6':
+            shifted = _map_coordinates_keys6(cube[:, :, k], coords)
+        else:
+            shifted = jax.scipy.ndimage.map_coordinates(
+                cube[:, :, k], coords, order=1, mode='constant', cval=0.0
+            )
 
         dispersed = dispersed + shifted * throughput[k] * dlam * quad_weight[k]
 
@@ -537,6 +578,50 @@ def _normal_cdf_antiderivative(z: jnp.ndarray) -> jnp.ndarray:
     return z * _normal_cdf(z) + _normal_pdf(z)
 
 
+def _bounded_cdf_antiderivative(z: jnp.ndarray) -> jnp.ndarray:
+    # Psi(z) - max(z, 0) = -|z| Phi(-|z|) + phi(z): even, bounded by phi(0);
+    # Phi(-|z|) via erfc avoids the 1 + erf cancellation in the tails
+    az = jnp.abs(z)
+    return -az * 0.5 * jax.scipy.special.erfc(az / jnp.sqrt(2.0)) + _normal_pdf(z)
+
+
+def _tent_second_difference_direct(z_taps: jnp.ndarray) -> jnp.ndarray:
+    # second difference of Psi(z) = z Phi(z) + phi(z) along the last axis
+    psi = _normal_cdf_antiderivative(z_taps)
+    return psi[..., 2:] - 2.0 * psi[..., 1:-1] + psi[..., :-2]
+
+
+def _tent_second_difference_stable(
+    z_taps: jnp.ndarray, inv_sigma: jnp.ndarray
+) -> jnp.ndarray:
+    # Psi = max(z, 0) + bounded remainder; the second difference of max(z, 0)
+    # at spacing h is exactly the tent clip(h - |z_mid|, 0, h), so no
+    # values of size |z| are ever differenced
+    bounded = _bounded_cdf_antiderivative(z_taps)
+    curved = bounded[..., 2:] - 2.0 * bounded[..., 1:-1] + bounded[..., :-2]
+    h = inv_sigma[..., None] if jnp.ndim(inv_sigma) else inv_sigma
+    tent = jnp.clip(h - jnp.abs(z_taps[..., 1:-1]), 0.0, h)
+    return curved + tent
+
+
+def _tent_second_difference(z_taps: jnp.ndarray, inv_sigma: jnp.ndarray) -> jnp.ndarray:
+    """Second difference of Psi along the last axis, dispatched on dtype.
+
+    ``z_taps[..., k]`` are consecutive tap arguments spaced ``inv_sigma``
+    apart; the result has one fewer entry at each end. Float64 inputs use
+    the direct second difference of ``Psi(z) = z Phi(z) + phi(z)``. Float32
+    inputs use the cancellation-free split ``Psi = max(z, 0) + remainder``:
+    the direct form differences values of size |z| (up to ~30) to obtain
+    O(1) results and loses float32 precision, while the split form's
+    intermediates stay bounded. The two agree to 1e-14 in float64; the
+    stable form moves about a quarter more memory in the backward pass,
+    which is why float64 keeps the direct form.
+    """
+    if jnp.dtype(z_taps.dtype) == jnp.dtype(jnp.float64):
+        return _tent_second_difference_direct(z_taps)
+    return _tent_second_difference_stable(z_taps, inv_sigma)
+
+
 def gaussian_tent_profile(u: jnp.ndarray, sigma: jnp.ndarray) -> jnp.ndarray:
     """Closed form of (normalized Gaussian_sigma convolved with unit tent)(u).
 
@@ -548,11 +633,267 @@ def gaussian_tent_profile(u: jnp.ndarray, sigma: jnp.ndarray) -> jnp.ndarray:
     line width in fine pixels. Both broadcast. Dimensionless; integrates
     to 1 over u.
     """
-    return sigma * (
-        _normal_cdf_antiderivative((u + 1.0) / sigma)
-        - 2.0 * _normal_cdf_antiderivative(u / sigma)
-        + _normal_cdf_antiderivative((u - 1.0) / sigma)
+    u = jnp.asarray(u)
+    sigma = jnp.asarray(sigma)
+    inv_sigma = 1.0 / sigma
+    z_taps = jnp.stack(
+        [(u - 1.0) * inv_sigma, u * inv_sigma, (u + 1.0) * inv_sigma], axis=-1
     )
+    return sigma * _tent_second_difference(z_taps, inv_sigma)[..., 0]
+
+
+# ---------------------------------------------------------------------------
+# Keys (1981) 6-point cubic convolution kernel along the dispersion axis.
+#
+# The fine grid holds point samples, so the deposit is the Gaussian line
+# profile convolved with an interpolation kernel. Linear interpolation (the
+# tent) adds (fine px)^2 / 6 of variance along the dispersion axis only; the
+# 6-point Keys kernel reproduces cubics, so it adds none. It is piecewise
+# cubic with integer knots j = -3..3 and C1, hence
+#     K(u) = sum_j alpha_j (u - j)_+^3 + beta_j (u - j)_+^2,
+# and (G_sigma * (. - j)_+^m)(u) = sigma^m Psi_m((u - j) / sigma) with
+# Psi_m(z) = E[(z + Z)_+^m]. Splitting Psi_m = P_m(z) H(z) + R_m(z),
+# P_m(z) = E[(z + Z)^m], the P_m H parts sum exactly to
+# K(u) + sigma^2 / 2 K''(u) (K'' averaged at knots), evaluated directly, and
+# the remainders R_m are bounded and decay like phi(z) poly(z), so float32
+# never differences large terms. Taps and knots share one integer lattice:
+# one erfc and one exp per lattice point, then a fixed stencil.
+# ---------------------------------------------------------------------------
+
+LINE_KERNELS = ('keys6', 'tent')
+
+# kernel support half-width in fine pixels
+_KERNEL_SUPPORT = {'keys6': 3, 'tent': 1}
+
+# truncated-power coefficients at knots j = -3..3 (jump of K'''/6 and K''/2)
+_KEYS6_ALPHA = np.array([-1, 8, -23, 32, -23, 8, -1], dtype=float) / 12.0
+_KEYS6_BETA = np.array([1, -4, 5, 0, -5, 4, -1], dtype=float) / 12.0
+
+
+def line_kernel_support(line_kernel: str) -> int:
+    """Half-width (fine pixels) of the dispersion-axis interpolation kernel."""
+    if line_kernel not in _KERNEL_SUPPORT:
+        raise ValueError(
+            f"line_kernel must be one of {LINE_KERNELS}, got {line_kernel!r}"
+        )
+    return _KERNEL_SUPPORT[line_kernel]
+
+
+def keys6_kernel(u):
+    """Keys 6-point cubic convolution kernel (array-API agnostic: numpy or jnp)."""
+    xp = jnp if isinstance(u, jnp.ndarray) else np
+    a = xp.abs(u)
+    return xp.where(
+        a < 1,
+        (4.0 / 3.0 * a - 7.0 / 3.0) * a * a + 1.0,
+        xp.where(
+            a < 2,
+            ((-7.0 / 12.0 * a + 3.0) * a - 59.0 / 12.0) * a + 2.5,
+            xp.where(a < 3, ((a / 12.0 - 2.0 / 3.0) * a + 1.75) * a - 1.5, 0.0),
+        ),
+    )
+
+
+def _keys6_second_derivative(u: jnp.ndarray) -> jnp.ndarray:
+    # K''(u), averaged over the two sides at the knots |u| = 1, 2, 3
+    a = jnp.abs(u)
+    piece = jnp.where(
+        a < 1,
+        8.0 * a - 14.0 / 3.0,
+        jnp.where(a < 2, -3.5 * a + 6.0, jnp.where(a < 3, a / 2.0 - 4.0 / 3.0, 0.0)),
+    )
+    piece = jnp.where(a == 1.0, 0.5 * (10.0 / 3.0 + 2.5), piece)
+    piece = jnp.where(a == 2.0, 0.5 * (-1.0 - 1.0 / 3.0), piece)
+    return jnp.where(a == 3.0, 0.5 * (1.0 / 6.0), piece)
+
+
+def _keys6_stencil(n_taps: int, dtype) -> tuple:
+    # banded matrices mapping the lattice (n_taps + 6 points) to taps
+    A = np.zeros((n_taps + 6, n_taps))
+    B = np.zeros((n_taps + 6, n_taps))
+    for k in range(7):
+        j = k - 3
+        for t in range(n_taps):
+            A[t - j + 3, t] = _KEYS6_ALPHA[k]
+            B[t - j + 3, t] = _KEYS6_BETA[k]
+    return jnp.asarray(A, dtype), jnp.asarray(B, dtype)
+
+
+def _keys6_gaussian_taps(
+    offset: jnp.ndarray, sigma: jnp.ndarray, halfwidth: int
+) -> jnp.ndarray:
+    """(Gaussian_sigma * keys6)(t - offset) at taps t = -halfwidth..halfwidth.
+
+    ``offset`` and ``sigma`` broadcast together (shape S); returns shape
+    S + (2 * halfwidth + 1,). Dimensionless; sums to 1 over a window that
+    covers the profile.
+    """
+    dt = jnp.result_type(offset, sigma)
+    n_taps = 2 * halfwidth + 1
+    lattice = jnp.arange(-halfwidth - 3, halfwidth + 4, dtype=dt)
+    s = sigma[..., None]
+    z = (lattice - offset[..., None]) / s
+    az = jnp.abs(z)
+    phic = 0.5 * jax.scipy.special.erfc(az / jnp.sqrt(2.0).astype(dt))
+    phi = jnp.exp(-0.5 * z * z) / jnp.sqrt(2.0 * jnp.pi).astype(dt)
+    r3 = -(az * az * az + 3.0 * az) * phic + (z * z + 2.0) * phi
+    r2 = jnp.sign(z) * (-(z * z + 1.0) * phic + az * phi)
+    A, B = _keys6_stencil(n_taps, dt)
+    remainder = (r3 * s**3) @ A + (r2 * s**2) @ B
+    u = jnp.arange(-halfwidth, halfwidth + 1, dtype=dt) - offset[..., None]
+    return remainder + keys6_kernel(u) + 0.5 * s * s * _keys6_second_derivative(u)
+
+
+# float32 path: wide lines switch to quadrature (see _keys6_line_taps)
+_KEYS6_QUADRATURE_MIN_SIGMA = 0.4
+_KEYS6_QUADRATURE_NODES = 8
+
+
+def _keys6_quadrature_weights(dtype) -> tuple:
+    # Gauss-Legendre nodes tau_k on [0, 1] and W[k, d] = w_k K(d - tau_k) for
+    # d = -2..3: lattice interval m feeds tap m + d (d = -3 gives K = 0)
+    x, w = np.polynomial.legendre.leggauss(_KEYS6_QUADRATURE_NODES)
+    tau, w = 0.5 * (x + 1.0), 0.5 * w
+    d = np.arange(-2, 4)
+    W = w[:, None] * keys6_kernel(d[None, :] - tau[:, None])
+    return jnp.asarray(tau, dtype), jnp.asarray(W, dtype)
+
+
+def _keys6_gaussian_taps_quadrature(
+    offset: jnp.ndarray, sigma: jnp.ndarray, halfwidth: int
+) -> jnp.ndarray:
+    """Same quantity as ``_keys6_gaussian_taps`` by per-interval quadrature.
+
+    On each unit lattice interval [m - offset, m + 1 - offset] the kernel
+    K(t - offset - x) is an exact cubic in x, so Gauss-Legendre quadrature
+    against the Gaussian needs one Gaussian per node, shared by all taps;
+    each interval feeds six taps through a constant (nodes x 6) matrix. Every
+    term is O(1) (no differencing), so float32 keeps ~4e-7 of peak at any
+    width; the quadrature error is below 7e-10 of peak for sigma >= 0.4 fine
+    px (8 nodes) and grows quickly below that.
+    """
+    dt = jnp.result_type(offset, sigma)
+    tau, W = _keys6_quadrature_weights(dt)
+    m = jnp.arange(-halfwidth - 3, halfwidth + 3, dtype=dt)
+    s = sigma[..., None, None]
+    x = (m[:, None] + tau[None, :]) - offset[..., None, None]
+    g = jnp.exp(-0.5 * (x / s) ** 2) / (jnp.sqrt(2.0 * jnp.pi).astype(dt) * s)
+    per_interval = g @ W  # (..., intervals, 6)
+    n_taps = 2 * halfwidth + 1
+    out = per_interval[..., 5 : 5 + n_taps, 0]  # d = -2: interval index t + 5
+    for col in range(1, 6):
+        lo = 5 - col
+        out = out + per_interval[..., lo : lo + n_taps, col]
+    return out
+
+
+def _keys6_line_taps(
+    offset: jnp.ndarray, sigma: jnp.ndarray, halfwidth: int
+) -> jnp.ndarray:
+    """keys6 line profile at taps, dispatched on dtype.
+
+    Float64 uses the exact truncated-power closed form at every width.
+    Float32 uses it below sigma = 0.4 fine px and the quadrature form at and
+    above: the closed form's float32 error grows ~sigma^3 (1.2e-4 of peak at
+    sigma 2.6), the quadrature's stays ~4e-7; the two agree to 7e-10 of
+    peak at the switch.
+    """
+    closed = _keys6_gaussian_taps(offset, sigma, halfwidth)
+    if jnp.dtype(jnp.result_type(offset, sigma)) == jnp.dtype(jnp.float64):
+        return closed
+    quad = _keys6_gaussian_taps_quadrature(offset, sigma, halfwidth)
+    wide = (sigma >= _KEYS6_QUADRATURE_MIN_SIGMA)[..., None]
+    return jnp.where(wide, quad, closed)
+
+
+def gaussian_keys6_profile(u: jnp.ndarray, sigma: jnp.ndarray) -> jnp.ndarray:
+    """Closed form of (normalized Gaussian_sigma convolved with keys6)(u).
+
+    The keys6 analogue of ``gaussian_tent_profile``: the dispersed line
+    profile of one spaxel, ``u`` the detector-axis distance from the
+    footprint centre in fine pixels, ``sigma`` the line width in fine
+    pixels. Both broadcast. Dimensionless; integrates to 1 over u.
+    """
+    u = jnp.asarray(u)
+    sigma = jnp.asarray(sigma)
+    u, sigma = jnp.broadcast_arrays(u, sigma)
+    # one tap at offset -u reproduces the profile at u
+    return _keys6_gaussian_taps(-u, sigma, 0)[..., 0]
+
+
+def line_dispersion_offsets(
+    lambda_sys: jnp.ndarray,
+    lambda_ref: float,
+    v_los: jnp.ndarray,
+    sigma_kms: jnp.ndarray,
+    dispersion: float,
+    oversample: int,
+) -> tuple:
+    """Per-spaxel footprint centre ``xi`` and width ``sigma_s`` in fine pixels.
+
+    ``xi = (lambda_obs - lambda_ref) / dispersion * oversample`` with
+    ``lambda_obs = lambda_sys * (1 + v_los / c)``, evaluated as the systemic
+    offset ``lambda_sys - lambda_ref`` (one scalar) plus the small Doppler
+    term ``lambda_sys * v_los / c`` per spaxel, so no per-spaxel absolute
+    wavelength (~1e3 nm) is ever differenced. In float32 that keeps ``xi``
+    to ~1e-6 fine pixels instead of ~1e-3 (one float32 ulp of 1300 nm is
+    28 km/s / 1000); in float64 the reordering is round-off level.
+
+    Parameters
+    ----------
+    lambda_sys : scalar
+        Systemic line wavelength ``lambda_rest * (1 + z)`` (nm).
+    lambda_ref : float
+        Grism zero-offset wavelength (nm).
+    v_los : array
+        Line-of-sight velocity per spaxel (km/s).
+    sigma_kms : scalar
+        Velocity dispersion (km/s).
+    dispersion : float
+        nm per coarse pixel.
+    oversample : int
+        Fine pixels per coarse pixel.
+
+    Returns
+    -------
+    (xi, sigma_s)
+        Fine-pixel footprint centre offset and Gaussian width per spaxel.
+    """
+    scale = oversample / dispersion  # fine pixels per nm
+    doppler_nm = lambda_sys * (v_los / C_KMS)
+    xi = ((lambda_sys - lambda_ref) + doppler_nm) * scale
+    sigma_s = (lambda_sys + doppler_nm) * (sigma_kms / C_KMS) * scale
+    return xi, sigma_s
+
+
+def _check_line_width(sigma_s: jnp.ndarray) -> None:
+    # traced widths are kept positive by the dispersion prior floor
+    if isinstance(sigma_s, jax.core.Tracer):
+        return
+    smin = float(jnp.min(sigma_s))
+    if not smin > 0.0:
+        raise ValueError(
+            f"line width sigma_s must be > 0 fine pixels, got min {smin} "
+            "(zero velocity dispersion makes the closed-form deposit 0/0)"
+        )
+
+
+def _line_deposit(
+    amp: jnp.ndarray,
+    offset: jnp.ndarray,
+    sigma_s: jnp.ndarray,
+    halfwidth: int,
+    line_kernel: str,
+) -> jnp.ndarray:
+    # amp times the line profile at taps t = -halfwidth..halfwidth around offset
+    if line_kernel == 'keys6':
+        return amp[..., None] * _keys6_line_taps(offset, sigma_s, halfwidth)
+    if line_kernel == 'tent':
+        taps = jnp.arange(-halfwidth - 1, halfwidth + 2, dtype=amp.dtype)
+        inv_sigma = 1.0 / sigma_s
+        z_taps = (taps - offset[..., None]) * inv_sigma[..., None]
+        return (amp * sigma_s)[..., None] * _tent_second_difference(z_taps, inv_sigma)
+    raise ValueError(f"line_kernel must be one of {LINE_KERNELS}, got {line_kernel!r}")
 
 
 def disperse_line_analytic(
@@ -561,14 +902,16 @@ def disperse_line_analytic(
     sigma_s: jnp.ndarray,
     halfwidth: int,
     weight: jnp.ndarray = None,
+    line_kernel: str = 'keys6',
 ) -> jnp.ndarray:
-    """Disperse one emission line in closed form, one spaxel at a time.
+    """Disperse one emission line in closed form, all spaxels and taps at once.
 
     Each source spaxel (r, j) contributes its line flux
     ``I_line[r, j] * weight[r, j]`` to the dispersed image, spread along
-    the dispersion axis (detector +x) within its own row as
-    ``gaussian_tent_profile`` centered ``xi[r, j]`` fine pixels from the
-    source column -- the line's dispersed footprint. Flux carried beyond
+    the dispersion axis (detector +x) within its own row as the line
+    profile (``gaussian_keys6_profile`` or ``gaussian_tent_profile``, per
+    ``line_kernel``) centered ``xi[r, j]`` fine pixels from the source
+    column -- the line's dispersed footprint. Flux carried beyond
     the stamp edge is dropped, matching ``disperse_cube``'s
     mode='constant' pull semantics.
 
@@ -585,12 +928,17 @@ def disperse_line_analytic(
         ``sigma_lambda / dispersion * oversample``.
     halfwidth : int
         Static half-width, in fine pixels, of the window each spaxel's
-        flux is spread over. Must cover ``max|xi| + ~4 max(sigma_s)``;
-        flux beyond the window is dropped (erfc-small when sized from
-        priors or concrete parameter values).
+        flux is spread over. Must cover ``max|xi| + ~4 max(sigma_s)``
+        plus the kernel support (``line_kernel_support``); flux beyond
+        the window is dropped (erfc-small when sized from priors or
+        concrete parameter values).
     weight : jnp.ndarray, optional
         Per-spaxel multiplier (throughput evaluated at each spaxel's
         observed wavelength). None = 1.
+    line_kernel : str, default 'keys6'
+        Interpolation kernel along the dispersion axis: ``'keys6'`` (adds
+        no line broadening) or ``'tent'`` (linear interpolation, adds
+        (fine px)^2 / 6 of variance; kept to reproduce earlier runs).
 
     Returns
     -------
@@ -600,27 +948,63 @@ def disperse_line_analytic(
     """
     if halfwidth < 1:
         raise ValueError(f"halfwidth must be >= 1, got {halfwidth}")
+    _check_line_width(sigma_s)
     amp = I_line if weight is None else I_line * weight
     n = I_line.shape[1]
-    out = jnp.zeros_like(I_line)
-    # consecutive taps share Psi evaluations: the profile at tap w is
-    # sigma * (Psi_{w+1} - 2 Psi_w + Psi_{w-1}), so a rolling second
-    # difference needs one new Psi (erf + exp) per tap instead of three
-    inv_sigma = 1.0 / sigma_s
-    amp_sigma = amp * sigma_s
-    P_prev = _normal_cdf_antiderivative((-halfwidth - 1 - xi) * inv_sigma)
-    P_cur = _normal_cdf_antiderivative((-halfwidth - xi) * inv_sigma)
-    for w in range(-halfwidth, halfwidth + 1):
-        P_next = _normal_cdf_antiderivative((w + 1 - xi) * inv_sigma)
-        term = amp_sigma * (P_next - 2.0 * P_cur + P_prev)
-        if w == 0:
-            out = out + term
-        elif w > 0:
-            out = out.at[:, w:].add(term[:, : n - w])
-        else:
-            out = out.at[:, :w].add(term[:, -w:])
-        P_prev, P_cur = P_cur, P_next
-    return out
+    # all taps at once: a (row, col, tap) tensor of each spaxel's deposit at
+    # offset w, then one gather collects the deposits landing on each output
+    # column (out-of-stamp sources masked, matching the constant-mode pull
+    # semantics)
+    deposit = _line_deposit(amp, xi, sigma_s, halfwidth, line_kernel)
+    col = jnp.arange(n)
+    tap = jnp.arange(2 * halfwidth + 1)
+    src_col = col[:, None] - tap[None, :] + halfwidth
+    valid = (src_col >= 0) & (src_col < n)
+    gathered = deposit[:, jnp.clip(src_col, 0, n - 1), tap[None, :]]
+    return jnp.sum(jnp.where(valid[None], gathered, 0.0), axis=-1)
+
+
+def disperse_line_analytic_local(
+    I_line: jnp.ndarray,
+    xi: jnp.ndarray,
+    sigma_s: jnp.ndarray,
+    halfwidth: int,
+    weight: jnp.ndarray = None,
+    line_kernel: str = 'keys6',
+) -> jnp.ndarray:
+    """Closed-form line dispersal with a per-spaxel window (scatter-add).
+
+    Same model as ``disperse_line_analytic``: spaxel (r, j) spreads
+    ``I_line * weight`` along +x as the ``line_kernel`` line profile
+    centred ``xi[r, j]`` fine pixels from its column. Here the ``2 * halfwidth + 1``
+    taps are centred on ``round(xi)`` for each spaxel instead of on the
+    source column, so ``halfwidth`` only has to cover the profile width
+    (see ``render.local_line_window_halfwidth_for_priors``). Deposits land
+    by scatter-add; flux beyond the stamp edge is dropped. The tap set
+    changes when ``xi`` crosses a half-integer, by the size of the tail
+    outside the window (below 1e-9 of the peak for a six-sigma window).
+    """
+    if halfwidth < 1:
+        raise ValueError(f"halfwidth must be >= 1, got {halfwidth}")
+    _check_line_width(sigma_s)
+    amp = I_line if weight is None else I_line * weight
+    nrow, n = I_line.shape
+    xi_round = jnp.round(xi)
+    frac = xi - xi_round
+    deposit = _line_deposit(amp, frac, sigma_s, halfwidth, line_kernel)
+    offsets = jnp.arange(-halfwidth, halfwidth + 1)
+    dest = (
+        jnp.arange(n)[None, :, None]
+        + xi_round[..., None].astype(jnp.int32)
+        + offsets[None, None, :]
+    )
+    valid = (dest >= 0) & (dest < n)
+    rows = jnp.broadcast_to(jnp.arange(nrow)[:, None, None], dest.shape)
+    return (
+        jnp.zeros((nrow, n), I_line.dtype)
+        .at[rows, jnp.clip(dest, 0, n - 1)]
+        .add(jnp.where(valid, deposit, 0.0))
+    )
 
 
 def _tent_running_integral(t: np.ndarray) -> np.ndarray:
@@ -629,20 +1013,58 @@ def _tent_running_integral(t: np.ndarray) -> np.ndarray:
     return p2(t + 1.0) - 2.0 * p2(t) + p2(t - 1.0)
 
 
+def _keys6_running_integral(t: np.ndarray) -> np.ndarray:
+    """Integral of the keys6 kernel from -inf to t (numpy, precompute only)."""
+    t = np.asarray(t, dtype=float)
+    # 2-point Gauss-Legendre is exact for the cubic pieces
+    nodes = np.array([-1.0, 1.0]) / np.sqrt(3.0)
+
+    def seg(a, b):
+        mid, half = 0.5 * (a + b), 0.5 * (b - a)
+        return half * keys6_kernel(mid[..., None] + half[..., None] * nodes).sum(-1)
+
+    tc = np.clip(t, -3.0, 3.0)
+    lo = np.floor(tc)
+    full = np.zeros_like(tc)
+    for j in range(-3, 3):
+        full = full + np.where(
+            lo > j, seg(np.full_like(tc, j), np.full_like(tc, j + 1)), 0.0
+        )
+    return full + seg(lo, tc)
+
+
+def _kernel_running_integral(t: np.ndarray, line_kernel: str) -> np.ndarray:
+    if line_kernel == 'keys6':
+        return _keys6_running_integral(t)
+    if line_kernel == 'tent':
+        return _tent_running_integral(t)
+    raise ValueError(f"line_kernel must be one of {LINE_KERNELS}, got {line_kernel!r}")
+
+
+def _kernel_values(u: np.ndarray, line_kernel: str) -> np.ndarray:
+    if line_kernel == 'keys6':
+        return keys6_kernel(np.asarray(u, dtype=float))
+    if line_kernel == 'tent':
+        return np.clip(1.0 - np.abs(u), 0.0, None)
+    raise ValueError(f"line_kernel must be one of {LINE_KERNELS}, got {line_kernel!r}")
+
+
 def continuum_trace_kernel(
     grism_pars: GrismPars,
     lambda_grid: jnp.ndarray,
     oversample: int,
     integration_window: Optional[Tuple[float, float]] = None,
+    line_kernel: str = 'keys6',
 ) -> tuple:
     """Precompute the exact continuum trace kernel (numpy, static).
 
     A flat-in-lambda continuum disperses to a (throughput-weighted) box
-    convolution along the dispersion axis of the tent-reconstructed image:
+    convolution along the dispersion axis of the image reconstructed with
+    the ``line_kernel`` interpolant K:
     ``D[r, q] = sum_j I_cont[r, j] * kernel[q - j - m_lo]``. The kernel is
 
         kernel(m) = (dispersion / oversample) *
-                    integral_{s_min}^{s_max} T(lambda(s)) tri(m - s) ds
+                    integral_{s_min}^{s_max} T(lambda(s)) K(m - s) ds
 
     with s the trace coordinate in fine pixels over the wavelength window
     [lambda_lo, lambda_hi]. Flat throughput uses the exact closed form; a
@@ -668,6 +1090,9 @@ def continuum_trace_kernel(
         ``RenderConfig.continuum_fills_stamp``) without resampling the
         throughput array. When None, falls back to the lambda_grid
         endpoints (legacy behavior).
+    line_kernel : str, default 'keys6'
+        Interpolation kernel K along the dispersion axis (``'keys6'`` or
+        ``'tent'``), matching the line deposit.
 
     Returns
     -------
@@ -682,17 +1107,19 @@ def continuum_trace_kernel(
         lam_lo, lam_hi = integration_window
     s_min = (lam_lo - grism_pars.lambda_ref) / grism_pars.dispersion * oversample
     s_max = (lam_hi - grism_pars.lambda_ref) / grism_pars.dispersion * oversample
-    m_lo = int(np.floor(s_min)) - 1
-    m_hi = int(np.ceil(s_max)) + 1
+    support = line_kernel_support(line_kernel)
+    m_lo = int(np.floor(s_min)) - support
+    m_hi = int(np.ceil(s_max)) + support
     m = np.arange(m_lo, m_hi + 1, dtype=float)
 
     if grism_pars.throughput is None:
         kern = scale * (
-            _tent_running_integral(m - s_min) - _tent_running_integral(m - s_max)
+            _kernel_running_integral(m - s_min, line_kernel)
+            - _kernel_running_integral(m - s_max, line_kernel)
         )
         return kern, m_lo
 
-    # throughput-weighted: integrate per unit-s segment (tent kinks sit on
+    # throughput-weighted: integrate per unit-s segment (kernel knots sit on
     # integer s) with fixed-order Gauss-Legendre
     T_samples = np.asarray(grism_pars.throughput, dtype=float)
     nodes, gl_weights = np.polynomial.legendre.leggauss(16)
@@ -705,8 +1132,8 @@ def continuum_trace_kernel(
         s = mid + half * nodes
         lam_s = grism_pars.lambda_ref + s * grism_pars.dispersion / oversample
         T_s = np.interp(lam_s, lam, T_samples)
-        tri = np.clip(1.0 - np.abs(m[:, None] - s[None, :]), 0.0, None)
-        kern += half * (tri * (T_s * gl_weights)[None, :]).sum(axis=1)
+        kv = _kernel_values(m[:, None] - s[None, :], line_kernel)
+        kern += half * (kv * (T_s * gl_weights)[None, :]).sum(axis=1)
     return scale * kern, m_lo
 
 

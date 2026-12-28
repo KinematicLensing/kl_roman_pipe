@@ -184,19 +184,21 @@ class ReparamStrategy(str, Enum):
     """
     Strategy for numerical conditioning in gradient-based samplers.
 
-    The Z-score reparameterization transforms sampling to a standardized
-    latent space where all parameters have O(1) scale. This is critical
+    The Z-score reparameterization samples flat latent z-scores of
+    unconstrained coordinates (``UnconstrainingTransform``), so all parameters
+    have O(1) scale and no prior-truncation walls. It never changes the
+    sampled density. This is critical
     for joint models where gradients can vary by 10^4+ across parameters.
 
     Attributes
     ----------
     NONE : str
-        Sample directly in physical space. Fast startup but may have
-        poor conditioning for multi-scale problems.
+        Sample the unconstrained coordinates directly (loc 0, scale 1).
+        Poor conditioning for multi-scale problems.
     PRIOR : str
-        Use prior mean/std for Z-score transform. Default choice.
-        Fast, requires no pre-computation, works well when prior
-        roughly matches posterior scale.
+        Z-score by the prior's mean/std in unconstrained coordinates.
+        Default choice; works well when the prior roughly matches the
+        posterior scale.
 
     For posterior-informed conditioning (a MAP-based mass matrix that also
     captures parameter correlations) use ``InferenceTask.laplace_preconditioner``
@@ -240,8 +242,9 @@ class NumpyroSamplerConfig(BaseSamplerConfig):
     reparam_strategy : ReparamStrategy
         Numerical conditioning strategy:
 
-        - 'none': Sample in physical space (no transform)
-        - 'prior': Z-score using prior mean/std (default, fast)
+        - 'none': Sample unconstrained coordinates without z-scoring
+        - 'prior': Z-score by the prior mean/std in unconstrained
+          coordinates (default)
 
         For posterior-informed conditioning, use
         ``InferenceTask.laplace_preconditioner`` instead.
@@ -277,9 +280,11 @@ class NumpyroSamplerConfig(BaseSamplerConfig):
     init_strategy : str
         Initialization strategy:
 
-        - 'prior': Sample initial positions from prior (default)
-        - 'median': Start at prior medians
-        - 'jitter': Prior median with small random perturbation
+        - 'prior': latent z uniform in (-2, 2), i.e. within two prior
+          standard deviations of the prior mean in unconstrained
+          coordinates (default)
+        - 'median': Start at z = 0 (prior mean in unconstrained coordinates)
+        - 'jitter': z = 0 with a N(0, 0.1) perturbation
 
     Examples
     --------
@@ -358,10 +363,68 @@ class NumpyroSamplerConfig(BaseSamplerConfig):
     # finite, and positive definite (dimension checked against the task at
     # run time).
     init_inverse_mass_matrix: Optional[np.ndarray] = None
+    # Chain initial points for the preconditioned path: 'map_jitter' (every
+    # chain at the MAP plus a 1% metric-scale jitter) or 'map_basins' (chain
+    # 0 at the MAP, the next chains at the best endpoint of each competing
+    # optimizer basin within chain_init_max_margin nats of the MAP, the rest
+    # jittered) -- see kl_pipe.sampling.initialization.chain_inits.
+    chain_init: str = 'map_jitter'
+    chain_init_max_margin: float = 20.0
+    # Two-stage warmup for the adapt-mass preconditioned path (opt-in with
+    # warmup_metric='pooled'). Stage 1 is the standard adaptive warmup; the
+    # draws of its last mass-matrix window are pooled over chains into one
+    # regularized covariance (no Laplace admixture: blending the Laplace
+    # metric in lost on every prototype fit and is unsafe at prior-wall MAPs);
+    # stage 2 restarts every chain from its stage-1 position with that metric
+    # frozen, warmup_stage2_draws of step-size warmup (mass adaptation again
+    # only when warmup_stage2_adapt, which re-noises the metric per chain),
+    # then the production draws. 'adapted' is the single-stage path.
+    warmup_metric: str = 'adapted'
+    warmup_stage2_draws: int = 50
+    warmup_stage2_adapt: bool = False
+    # laplace single-stage path only: run warmup and sampling as two calls so
+    # per-draw warmup steps / accept / step size and the warmup vs sampling
+    # wall split are recorded. Same algorithm, different RNG stream than the
+    # one-call default, so off unless a run asks for it.
+    record_warmup: bool = False
 
     def __post_init__(self):
         if not 0 < self.target_accept_prob < 1:
             raise ValueError("target_accept_prob must be in (0, 1)")
+        if not isinstance(self.record_warmup, bool):
+            raise ValueError(
+                f"record_warmup must be a bool, got {self.record_warmup!r}"
+            )
+        if self.record_warmup and not (
+            self.precondition == 'laplace' and self.warmup_metric == 'adapted'
+        ):
+            raise ValueError(
+                "record_warmup requires precondition='laplace' and "
+                "warmup_metric='adapted' (the pooled path records its own stages)"
+            )
+        if self.warmup_metric not in ('adapted', 'pooled'):
+            raise ValueError(
+                f"warmup_metric must be 'adapted' or 'pooled', got {self.warmup_metric!r}"
+            )
+        if self.warmup_metric == 'pooled' and not (
+            self.precondition == 'laplace' and self.precondition_adapt_mass
+        ):
+            raise ValueError(
+                "warmup_metric='pooled' requires precondition='laplace' and "
+                "precondition_adapt_mass=True (stage 1 is the adaptive warmup)"
+            )
+        if (
+            isinstance(self.warmup_stage2_draws, bool)
+            or not isinstance(self.warmup_stage2_draws, int)
+            or self.warmup_stage2_draws < 1
+        ):
+            raise ValueError(
+                f"warmup_stage2_draws must be an int >= 1, got {self.warmup_stage2_draws!r}"
+            )
+        if not isinstance(self.warmup_stage2_adapt, bool):
+            raise ValueError(
+                f"warmup_stage2_adapt must be a bool, got {self.warmup_stage2_adapt!r}"
+            )
         if self.precondition_unconstrained and self.precondition != 'laplace':
             raise ValueError(
                 "precondition_unconstrained requires precondition='laplace'"

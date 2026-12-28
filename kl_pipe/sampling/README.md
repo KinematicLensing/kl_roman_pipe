@@ -18,7 +18,7 @@ Architecture and implementation reference for the MCMC sampling infrastructure. 
 | `emcee.py` | `EmceeSampler` -- ensemble MCMC (gradient-free) |
 | `nautilus.py` | `NautilusSampler` -- neural nested sampling |
 | `blackjax.py` | `BlackJAXSampler` -- JAX-native HMC/NUTS |
-| `numpyro.py` | `NumpyroSampler` -- NUTS with Z-score reparam (RECOMMENDED) |
+| `numpyro.py` | `NumpyroSampler` -- NUTS; Laplace-preconditioned unconstrained coords in production, Z-score reparam when unpreconditioned (RECOMMENDED) |
 | `ultranest.py` | `UltraNestSampler` -- placeholder, NOT IMPLEMENTED |
 | `diagnostics.py` | Trace plots, corner plots, recovery plots, sampler comparison |
 
@@ -73,23 +73,18 @@ Sampled parameter order is always **sorted alphabetically** -- this is the canon
 
 ### Z-Score Reparameterization (NumPyro)
 
-The NumPyro backend samples in a standardized latent space where all parameters are O(1). For each parameter:
+Used only when `precondition` is unset. With `precondition='laplace'` (the production setting) the backend samples in `UnconstrainingTransform` coordinates with the MAP-Hessian Laplace metric as the initial dense mass matrix instead. Without preconditioning each parameter is mapped to the real line by the same `UnconstrainingTransform` bijection and then standardized:
 
 ```
-z ~ Normal(0, 1)           # latent variable
-theta = loc + scale * z    # physical parameter
+eta = transform.forward(theta)   # logit / log / identity from the prior support
+z = (eta - loc) / scale          # loc, scale = mean, std of prior draws in eta
+z ~ ImproperUniform              # flat: adds nothing to the density
+factor: log_post(theta) + log|dtheta/deta|
 ```
 
-The `numpyro.factor("log_posterior", log_post_fn(theta))` call adds the full log-posterior (prior + likelihood) to the model. The latent Normal(0,1) is purely for numerical conditioning -- it is NOT the prior.
+The latent sites must stay flat: a proper distribution on them (e.g. `Normal(0, 1)`) multiplies the posterior by an extra prior `N(theta; loc, scale)`. `tests/test_numpyro.py::TestTargetDensity` checks that the sampled density equals the task posterior for every prior type. Sampling in unconstrained coordinates also removes the prior-truncation walls and the divergences they cause.
 
-Per-prior-type scaling rules (`compute_reparam_scales()`):
-
-| Prior Type | loc | scale |
-|------------|-----|-------|
-| `Gaussian(mu, sigma)` | `mu` | `sigma` |
-| `TruncatedNormal(mu, sigma, ...)` | `mu` | `sigma` |
-| `Uniform(low, high)` | `(low+high)/2` | `(high-low)/4` |
-| `LogUniform(low, high)` | `exp(log_mid)` | `exp(log_mid) * log_scale` |
+`compute_latent_scales()` uses 4096 prior draws with a fixed key, so the scales are identical across runs.
 
 ---
 
@@ -222,8 +217,8 @@ print(f"Divergences: {result.diagnostics['n_divergences']}")
 
 | Value | Description |
 |-------|-------------|
-| `NONE` | Sample in physical space (no transform) |
-| `PRIOR` | Z-score using prior mean/std (default, fast) |
+| `NONE` | Sample unconstrained coordinates eta directly (no z-scoring) |
+| `PRIOR` | Z-score eta by the prior's mean/std in eta (default) |
 
 For posterior-informed conditioning (a MAP-based mass matrix capturing parameter
 correlations), use `InferenceTask.laplace_preconditioner` instead of a reparam strategy
@@ -238,6 +233,23 @@ coordinates) replaces the Laplace metric as the kernel's initial metric -- e.g.
 donating a previous same-fit run's warmup-adapted matrix
 (`diagnostics['adapted_inverse_mass_matrix']`, recorded with
 `precondition_adapt_mass=True`) to an escalation rerun.
+
+The preconditioner is assembled by `kl_pipe/sampling/initialization.py`:
+`Initializer(task, InitConfig(), seed).run()` gives the starts, MAP, metric,
+preconditioner and summary columns in one `InitResult`; the pieces (start
+proposals incl. image-moment starts, multi-start MAP finder with basin
+clustering and Newton polish, `EigenFloor` rules, chain initial points) stay
+public. See `docs/fit_initialization.md` for the user pathway and the
+provenance of the defaults.
+
+A completed preconditioned run keeps its warm state: `sampler.continue_sampling(n)`
+draws `n` more per chain from the final position, step size and metric with no
+warmup and returns the union of all draws so far (chain-major; r-hat/ESS on the
+union; per-draw diagnostics concatenated; `metadata['continuations']` counts the
+calls). Repeated calls extend the same chains; same-size calls reuse one MCMC
+object. This is how a marginal run (r-hat 1.05-1.2, no divergences) is cheaply
+brought over a convergence gate: draw a block, check, repeat. Chains in
+different basins (r-hat well above 1.2) need a fresh start, not more draws.
 
 ---
 
